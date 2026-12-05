@@ -1,5 +1,57 @@
 import { getMinConfidenceForValidation } from './constants.js';
-import type { RawIssue, ValidatedIssue } from './types.js';
+import {
+  normalizeIssueCategory,
+  type RawIssue,
+  type Severity,
+  type ValidatedIssue,
+} from './types.js';
+
+/** Normalize model-provided severity aliases before using them as severity keys. */
+const SEVERITY_ALIASES: Record<string, Severity> = {
+  // Canonical values.
+  critical: 'critical',
+  error: 'error',
+  warning: 'warning',
+  suggestion: 'suggestion',
+  // Category values that models occasionally emit in the severity field.
+  style: 'suggestion',
+  maintainability: 'suggestion',
+  performance: 'warning',
+  logic: 'warning',
+  security: 'warning',
+  // Other common severities.
+  warn: 'warning',
+  info: 'suggestion',
+  minor: 'suggestion',
+  fatal: 'critical',
+  high: 'critical',
+};
+
+export function normalizeSeverity(value: unknown, fallback: Severity = 'warning'): Severity {
+  if (typeof value !== 'string') {
+    return fallback;
+  }
+
+  const key = value.trim().toLowerCase();
+  // hasOwnProperty 兜底：原型链上的属性（如 `toString`）不能被当成别名。
+  const alias = Object.prototype.hasOwnProperty.call(SEVERITY_ALIASES, key)
+    ? SEVERITY_ALIASES[key]
+    : undefined;
+  return alias ?? fallback;
+}
+
+/** Style findings cannot block publication, regardless of which reviewer reported them. */
+export function capStyleSeverity<T extends Pick<RawIssue, 'category' | 'severity'>>(
+  issue: T
+): Omit<T, 'category' | 'severity'> & Pick<RawIssue, 'category' | 'severity'> {
+  const category = normalizeIssueCategory(issue.category);
+  if (category !== 'style') return issue;
+
+  const severity = normalizeSeverity(issue.severity);
+  if (severity !== 'critical' && severity !== 'error') return issue;
+
+  return { ...issue, category, severity: 'warning' };
+}
 
 const LOW_SIGNAL_SUGGESTION_CATEGORIES = new Set(['style', 'maintainability', 'performance']);
 const STRICT_WARNING_CATEGORIES = new Set(['style', 'maintainability']);

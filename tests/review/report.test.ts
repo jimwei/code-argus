@@ -103,6 +103,18 @@ describe('calculateMetrics', () => {
     expect(Object.values(metrics.by_category).every(Number.isFinite)).toBe(true);
   });
 
+  it('explains merged findings without counting them as rejected in rendered reports', () => {
+    const issue = createMockValidatedIssue({ id: 'survivor' });
+    const metrics = calculateMetrics([issue, createMockRawIssue({ id: 'merged' })], [issue], 1, 1);
+    const report = generateReport([issue], [], metrics);
+    expect(formatAsMarkdown(report)).toContain('| 已合并 | 1 |');
+    expect(formatAsMarkdown(report, { language: 'en' })).toContain('| Deduplicated | 1 |');
+    expect(formatAsSummary(report)).toContain(
+      'Scanned: 2 | Confirmed: 1 | Rejected: 0 | Deduplicated: 1'
+    );
+    expect(JSON.parse(formatAsJson(report)).metrics.deduplicated).toBe(1);
+  });
+
   it('should handle empty arrays', () => {
     const metrics = calculateMetrics([], []);
 

@@ -89,7 +89,7 @@ Instructions:
 2. Use \`report_issue\` for each issue you find.
 3. Write \`title\`, \`description\`, and \`suggestion\` in ${langLabel}.
 4. Use category \`${category}\` unless you have a better fit.
-5. Default severity is \`${defaultSeverity}\` when the issue does not need escalation.
+5. Default severity is \`${defaultSeverity}\` when the issue does not need escalation. Pure style and formatting findings are at most warnings, even if a project rule uses mandatory wording. Use a non-style category only when you can explain the concrete non-style impact.
 6. Confidence must be a number between 0 and 1.
 
 Agent-specific review focus:

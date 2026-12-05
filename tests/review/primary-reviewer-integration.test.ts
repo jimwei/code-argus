@@ -4,8 +4,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 import type { RuntimeExecuteOptions, RuntimeExecution } from '../../src/runtime/types.js';
+import type { LoadedCustomAgent } from '../../src/review/custom-agents/index.js';
+import type { ValidatedIssue } from '../../src/review/types.js';
 const mocks = vi.hoisted(() => ({
   execute: vi.fn(),
+  generateText: vi.fn(),
   custom: vi.fn(),
   fix: vi.fn(),
   select: vi.fn(),
@@ -17,6 +20,7 @@ vi.mock('../../src/runtime/factory.js', () => ({
     kind: 'openai-responses',
     config: { models: { main: 'test' } },
     execute: mocks.execute,
+    generateText: mocks.generateText,
   }),
 }));
 vi.mock('../../src/review/custom-agents/executor.js', () => ({
@@ -164,6 +168,175 @@ it('runs the selected primary once, preserves supplemental matching and validato
   expect(report.metadata.agents_used.sort()).toEqual(['custom:extra', 'custom:primary']);
   expect(report.metadata.review_complete).toBe(true);
   expect(report.metadata.tokens_used).toBe(18);
+});
+
+it.each([false, true])(
+  'counts a shared primary/supplemental root cause once (segmented: %s)',
+  async (segmented) => {
+    mocks.segmented = segmented;
+    const { orchestrator } = await fixture({ reviewMode: 'fast' });
+    const baseIssue: ValidatedIssue = {
+      id: 'primary',
+      file: 'src/a.ts',
+      line_start: 1,
+      line_end: 1,
+      category: 'logic',
+      severity: 'error',
+      title: 'Saved Enter action stops firing',
+      description: 'The previous event is no longer dispatched.',
+      confidence: 0.92,
+      source_agent: 'custom:primary',
+      validation_status: 'confirmed',
+      final_confidence: 0.95,
+      grounding_evidence: {
+        checked_files: [],
+        checked_symbols: [],
+        related_context: '',
+        reasoning: '',
+      },
+    };
+    const duplicate: ValidatedIssue = {
+      ...baseIssue,
+      id: 'supplemental',
+      title: 'Existing input binding is no longer dispatched on Enter',
+      severity: 'warning',
+      source_agent: 'custom:extra',
+    };
+    const queued: ValidatedIssue[] = [];
+    const validated = new Map([
+      [baseIssue.title, baseIssue],
+      [duplicate.title, duplicate],
+    ]);
+    mocks.validator.mockReturnValue({
+      enqueue: (issue: ValidatedIssue) => {
+        queued.push(validated.get(issue.title)!);
+        return null;
+      },
+      flush: async () => ({
+        issues: queued,
+        inputTokensUsed: 0,
+        cachedInputTokensUsed: 0,
+        outputTokensUsed: 0,
+        tokensUsed: 0,
+      }),
+    });
+    mocks.execute.mockImplementation((options: RuntimeExecuteOptions) => ({
+      async *[Symbol.asyncIterator]() {
+        if (!segmented || String(options.prompt).includes('+src/a.ts')) {
+          await options.tools!.find((t) => t.name === 'report_issue')!.execute(baseIssue);
+        }
+        yield {
+          type: 'result',
+          status: 'success',
+          usage: { inputTokens: 10, outputTokens: 2, cachedInputTokens: 4 },
+        };
+      },
+      close: async () => {},
+    }));
+    mocks.custom.mockImplementation(async (agents: LoadedCustomAgent[], options, callbacks) =>
+      agents.map((agent) => {
+        callbacks.onAgentStart?.(agent);
+        const issues = !segmented || options.diffContent.includes('+src/a.ts') ? [duplicate] : [];
+        issues.forEach((issue) => callbacks.onIssueDiscovered(issue));
+        const result = {
+          agent_id: agent.id,
+          agent_name: agent.name,
+          issues,
+          execution_time_ms: 1,
+          ...usage,
+        };
+        callbacks.onAgentComplete?.(agent, result);
+        return result;
+      })
+    );
+    mocks.generateText.mockResolvedValue({
+      text: JSON.stringify({ duplicatePairs: [1] }),
+      completion: 'complete',
+      usage: { inputTokens: 20, cachedInputTokens: 7, outputTokens: 3 },
+    });
+
+    const report = await review(orchestrator);
+    expect(queued.map((issue) => issue.id).sort()).toEqual(['primary', 'supplemental']);
+    expect(mocks.generateText).toHaveBeenCalledOnce();
+    expect(report.issues.map((issue) => issue.id)).toEqual(['primary']);
+    expect(report.metrics).toMatchObject({
+      total_scanned: 2,
+      confirmed: 1,
+      deduplicated: 1,
+      rejected: 0,
+      by_severity: { error: 1, warning: 0 },
+    });
+    expect(report.metadata.tokens_used).toBe((segmented ? 36 : 18) + 23);
+    expect(report.metadata.cached_input_tokens_used).toBe((segmented ? 12 : 6) + 7);
+  }
+);
+
+it('keeps a confirmed correction when an earlier report from the same reviewer is rejected', async () => {
+  const { orchestrator } = await fixture({ reviewMode: 'fast' });
+  const submitted: Array<Pick<ValidatedIssue, 'category' | 'severity' | 'confidence'>> = [];
+  const confirmed: ValidatedIssue[] = [];
+  mocks.validator.mockReturnValue({
+    enqueue: (issue: ValidatedIssue) => {
+      submitted.push(issue);
+      const isConfirmed = issue.category === 'logic';
+      const validated: ValidatedIssue = {
+        ...issue,
+        validation_status: isConfirmed ? 'confirmed' : 'rejected',
+        final_confidence: isConfirmed ? issue.confidence : 0,
+        grounding_evidence: {
+          checked_files: [],
+          checked_symbols: [],
+          related_context: '',
+          reasoning: '',
+        },
+      };
+      if (!isConfirmed) return validated;
+      confirmed.push(validated);
+      return null;
+    },
+    flush: async () => ({
+      issues: confirmed,
+      inputTokensUsed: 0,
+      cachedInputTokensUsed: 0,
+      outputTokensUsed: 0,
+      tokensUsed: 0,
+    }),
+  });
+  mocks.execute.mockImplementation((options: RuntimeExecuteOptions) => ({
+    async *[Symbol.asyncIterator]() {
+      const tool = options.tools!.find((t) => t.name === 'report_issue')!;
+      const finding = {
+        file: 'src/a.ts',
+        line_start: 1,
+        line_end: 1,
+        severity: 'error',
+        description: 'The Enter handler never calls submit.',
+      };
+      await tool.execute({
+        ...finding,
+        category: 'style',
+        title: 'Inconsistent keyboard behavior',
+        confidence: 0.7,
+      });
+      await tool.execute({
+        ...finding,
+        category: 'logic',
+        title: 'Keyboard users cannot submit',
+        confidence: 0.98,
+      });
+      yield { type: 'result', status: 'success' };
+    },
+    close: async () => {},
+  }));
+
+  const report = await review(orchestrator);
+  expect(submitted).toMatchObject([
+    { category: 'style', severity: 'warning', confidence: 0.7 },
+    { category: 'logic', severity: 'error', confidence: 0.98 },
+  ]);
+  expect(report.issues).toMatchObject([{ category: 'logic', severity: 'error' }]);
+  expect(report.metrics).toMatchObject({ total_scanned: 2, confirmed: 1, rejected: 1 });
+  expect(mocks.generateText).not.toHaveBeenCalled();
 });
 
 it('does not report text-only deletions as complete when the reviewer fails', async () => {

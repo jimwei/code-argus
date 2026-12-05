@@ -30,6 +30,7 @@ import type {
 import { z, toJSONSchema } from 'zod';
 
 import type { ArgusRuntimeConfig } from '../config/env.js';
+import { createOpenAITextProvenance } from './openai-completion.js';
 import type {
   AgentRuntime,
   RuntimeExecuteOptions,
@@ -621,6 +622,7 @@ export class OpenAIResponsesRuntime implements AgentRuntime {
       const transport = createProviderTransport();
       let message: AssistantMessage | undefined;
       let reportedUsage: RuntimeUsage | undefined;
+      const provenance = createOpenAITextProvenance();
       try {
         throwIfAborted(options.abortController?.signal);
         message = await watchdog.wait(() =>
@@ -631,6 +633,7 @@ export class OpenAIResponsesRuntime implements AgentRuntime {
             onProviderStreamEvent: (event) => {
               watchdog.touch();
               reportedUsage = normalizeProviderUsage(event) ?? reportedUsage;
+              provenance.observe(event);
             },
           })
         );
@@ -660,7 +663,17 @@ export class OpenAIResponsesRuntime implements AgentRuntime {
         watchdog.dispose();
       }
       usage = mergeUsage(usage, reportedUsage ?? normalizeUsage(message));
-      const text = extractAssistantText(message);
+      // The raw stream must identify the final text, and pi-ai must not have
+      // recognized an incompatible stop (for example, tool use).
+      const finalText = provenance.finalText();
+      if (
+        finalText &&
+        message.stopReason === 'stop' &&
+        (message.rawStopReason == null || message.rawStopReason === 'completed')
+      ) {
+        return { text: finalText, usage, completion: 'complete' };
+      }
+      const text = extractAssistantText(message) ?? finalText;
       if (!text) {
         const error = buildNoTextError(message, {
           attempts: attempt + 1,
@@ -678,7 +691,7 @@ export class OpenAIResponsesRuntime implements AgentRuntime {
         }
         continue;
       }
-      return { text, usage };
+      return { text, usage, completion: 'incomplete' };
     }
   }
 

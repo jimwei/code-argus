@@ -47,7 +47,11 @@ import {
   OpenAIResponsesRuntime,
   createRuntimeFromEnv,
 } from '../../src/runtime/index.js';
-import { toPiTool, toThinkingLevel } from '../../src/runtime/openai-responses.js';
+import {
+  toPiTool,
+  toThinkingLevel,
+  type PiCompleteFn,
+} from '../../src/runtime/openai-responses.js';
 import { convertResponsesTools } from '@earendil-works/pi-ai/api/openai-responses-shared';
 import type { ArgusRuntimeConfig } from '../../src/config/env.js';
 import type { RuntimeToolDefinition } from '../../src/runtime/types.js';
@@ -252,59 +256,43 @@ describe('runtime execution', () => {
     expect(runtime.config.models.main).toBe('claude-main');
   });
 
-  it('generates plain text through the Claude runtime abstraction', async () => {
-    anthropicMessagesCreateMock.mockResolvedValue({
-      content: [
-        {
-          type: 'text',
-          text: '{"agents":["logic-reviewer"]}',
-        },
-      ],
-      usage: {
-        input_tokens: 6,
-        output_tokens: 4,
-      },
-    });
+  it.each([
+    ['end_turn', 'complete'],
+    ['stop_sequence', 'complete'],
+    ['max_tokens', 'incomplete'],
+    ['pause_turn', 'incomplete'],
+    ['tool_use', 'incomplete'],
+    ['refusal', 'incomplete'],
+    [undefined, 'incomplete'],
+    ['end_turn', 'incomplete', ''],
+  ])(
+    'classifies Claude text generation stopped by %s as %s',
+    async (stopReason, completion, text = '{"agents":["logic-reviewer"]}') => {
+      anthropicMessagesCreateMock.mockResolvedValue({
+        content: [{ type: 'text', text }],
+        ...(stopReason !== undefined ? { stop_reason: stopReason } : {}),
+        usage: { input_tokens: 6, output_tokens: 4 },
+      });
 
-    const runtime = new ClaudeAgentRuntime(
-      {
+      const runtime = new ClaudeAgentRuntime({
         runtime: 'claude-agent',
-        models: {
-          main: 'claude-main',
-          light: 'claude-light',
-          validator: 'claude-validator',
-        },
-        claude: {
-          apiKey: 'claude-key',
-          source: 'argus',
-        },
-      },
-      {
-        messages: {
-          create: anthropicMessagesCreateMock,
-        },
-      } as any
-    );
+        models: { main: 'claude-main', light: 'claude-light', validator: 'claude-validator' },
+        claude: { apiKey: 'claude-key', source: 'argus' },
+      });
+      const result = await runtime.generateText({
+        model: 'claude-light',
+        maxOutputTokens: 256,
+        prompt: 'Choose agents',
+      });
 
-    const result = await runtime.generateText({
-      model: 'claude-light',
-      maxOutputTokens: 256,
-      prompt: 'Choose agents',
-    });
-
-    expect(anthropicMessagesCreateMock).toHaveBeenCalledWith({
-      model: 'claude-light',
-      max_tokens: 256,
-      messages: [{ role: 'user', content: 'Choose agents' }],
-    });
-    expect(result).toEqual({
-      text: '{"agents":["logic-reviewer"]}',
-      usage: {
-        inputTokens: 6,
-        outputTokens: 4,
-      },
-    });
-  });
+      expect(anthropicMessagesCreateMock).toHaveBeenCalledWith({
+        model: 'claude-light',
+        max_tokens: 256,
+        messages: [{ role: 'user', content: 'Choose agents' }],
+      });
+      expect(result).toEqual({ text, completion, usage: { inputTokens: 6, outputTokens: 4 } });
+    }
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -338,6 +326,19 @@ function createAssistantMessage(overrides: Partial<AssistantMessage> = {}): Assi
     stopReason: 'stop',
     timestamp: 1,
     ...overrides,
+  };
+}
+
+function completePiText(text: string): PiCompleteFn {
+  return async (model, _context, options) => {
+    await options?.onProviderStreamEvent?.(
+      { type: 'response.completed', response: { status: 'completed', output_text: text } },
+      model
+    );
+    return createAssistantMessage({
+      content: [{ type: 'text', text }],
+      rawStopReason: 'completed',
+    });
   };
 }
 
@@ -1035,15 +1036,14 @@ describe('openai-responses text generation (pi-ai)', () => {
   };
 
   it('generates plain text and forwards the reasoning effort', async () => {
-    const completeSimple = vi.fn(async () =>
-      createAssistantMessage({ content: [{ type: 'text', text: 'summary' }] })
-    );
+    const completeSimple = vi.fn(completePiText('summary'));
     const runtime = new OpenAIResponsesRuntime(config, { completeSimple });
 
     const result = await runtime.generateText({ prompt: 'Summarize', maxOutputTokens: 512 });
 
     expect(result).toEqual({
       text: 'summary',
+      completion: 'complete',
       usage: { inputTokens: 12, cachedInputTokens: 2, outputTokens: 4 },
     });
     expect(completeSimple.mock.calls[0]![2]).toMatchObject({
@@ -1051,6 +1051,84 @@ describe('openai-responses text generation (pi-ai)', () => {
       maxTokens: 512,
       reasoning: 'high',
     });
+  });
+
+  it.each([undefined, 'completed'])(
+    'does not treat a normalized stop with raw reason %s as proof of final text',
+    async (rawStopReason) => {
+      const text = '{"groups":[]}';
+      const completeSimple = vi.fn(async () =>
+        createAssistantMessage({
+          content: [{ type: 'text', text }],
+          stopReason: 'stop',
+          rawStopReason,
+        })
+      );
+      const runtime = new OpenAIResponsesRuntime(config, { completeSimple });
+
+      await expect(runtime.generateText({ prompt: 'Return JSON' })).resolves.toMatchObject({
+        text,
+        completion: 'incomplete',
+      });
+    }
+  );
+
+  it.each([
+    { type: 'response.completed', status: 'completed', completion: 'complete' },
+    { type: 'response.completed', status: undefined, completion: 'complete' },
+    { type: 'response.completed', status: 'in_progress', completion: 'incomplete' },
+    {
+      type: 'response.completed',
+      status: 'incomplete',
+      reason: 'max_output_tokens',
+      completion: 'incomplete',
+    },
+    {
+      type: 'response.incomplete',
+      status: 'incomplete',
+      reason: 'max_output_tokens',
+      completion: 'incomplete',
+    },
+    { type: 'response.incomplete', status: undefined, completion: 'incomplete' },
+    { type: 'response.incomplete', status: 'completed', completion: 'incomplete' },
+  ])('classifies real pi-ai $type with status $status as $completion', async (terminal) => {
+    const text = '{"groups":[]}';
+    const events = [
+      {
+        type: 'response.output_item.added',
+        output_index: 0,
+        item: { type: 'message', id: 'msg_1', role: 'assistant', content: [] },
+      },
+      { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: text },
+      { type: 'response.output_text.done', output_index: 0, content_index: 0, text },
+      {
+        type: terminal.type,
+        response: {
+          id: 'text-result',
+          status: terminal.status,
+          incomplete_details: terminal.reason ? { reason: terminal.reason } : null,
+          output: [],
+          usage: { input_tokens: 3, output_tokens: 1 },
+        },
+      },
+    ];
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new globalThis.Response(
+          events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''),
+          {
+            headers: { 'content-type': 'text/event-stream' },
+          }
+        )
+    );
+    const runtime = new OpenAIResponsesRuntime(config);
+
+    await expect(runtime.generateText({ prompt: 'Return JSON' })).resolves.toEqual({
+      text,
+      completion: terminal.completion,
+      usage: { inputTokens: 3, outputTokens: 1 },
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it('throws when the model returns no text', async () => {
@@ -1446,15 +1524,14 @@ describe('pi-ai provider recovery', () => {
     const completeSimple = vi
       .fn()
       .mockResolvedValueOnce(createAssistantMessage({ content: [] }))
-      .mockResolvedValueOnce(
-        createAssistantMessage({ content: [{ type: 'text', text: 'Recovered' }] })
-      );
+      .mockImplementationOnce(completePiText('Recovered'));
     const result = await finishRetries(
       new OpenAIResponsesRuntime(config, { completeSimple }).generateText({ prompt: 'Summary' })
     );
 
     expect(result).toEqual({
       text: 'Recovered',
+      completion: 'complete',
       usage: { inputTokens: 24, cachedInputTokens: 4, outputTokens: 8 },
     });
     expect(completeSimple).toHaveBeenCalledTimes(2);
@@ -1481,9 +1558,7 @@ describe('pi-ai provider recovery', () => {
       .fn()
       .mockRejectedValueOnce(new Error('network'))
       .mockResolvedValueOnce(createAssistantMessage({ content: [] }))
-      .mockResolvedValueOnce(
-        createAssistantMessage({ content: [{ type: 'text', text: 'Recovered' }] })
-      );
+      .mockImplementationOnce(completePiText('Recovered'));
     const result = await finishRetries(
       new OpenAIResponsesRuntime(config, { completeSimple }).generateText({ prompt: 'Summary' })
     );
@@ -1491,6 +1566,7 @@ describe('pi-ai provider recovery', () => {
     expect(completeSimple).toHaveBeenCalledTimes(3);
     expect(result).toEqual({
       text: 'Recovered',
+      completion: 'complete',
       usage: { inputTokens: 24, cachedInputTokens: 4, outputTokens: 8 },
     });
   });

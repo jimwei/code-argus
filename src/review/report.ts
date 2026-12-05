@@ -101,6 +101,7 @@ const TRANSLATIONS = {
     Metric: '指标',
     'Total Scanned': '总扫描数',
     Confirmed: '已确认',
+    Deduplicated: '已合并',
     Rejected: '已拒绝',
     Uncertain: '不确定',
 
@@ -212,7 +213,8 @@ const DEFAULT_OPTIONS: Required<ReportOptions> = {
 export function calculateMetrics(
   rawIssues: RawIssue[],
   validatedIssues: ValidatedIssue[],
-  filesReviewed: number = 0
+  filesReviewed: number = 0,
+  deduplicated: number = 0
 ): ReviewMetrics {
   const bySeverity: Record<Severity, number> = {
     critical: 0,
@@ -237,7 +239,8 @@ export function calculateMetrics(
   return {
     total_scanned: rawIssues.length,
     confirmed: validatedIssues.filter((i) => i.validation_status === 'confirmed').length,
-    rejected: rawIssues.length - validatedIssues.length,
+    ...(deduplicated > 0 ? { deduplicated } : {}),
+    rejected: rawIssues.length - validatedIssues.length - deduplicated,
     uncertain: validatedIssues.filter((i) => i.validation_status === 'uncertain').length,
     by_severity: bySeverity,
     by_category: byCategory,
@@ -569,6 +572,9 @@ export function formatAsMarkdown(report: ReviewReport, options?: ReportOptions):
   lines.push(`|--------|-------|`);
   lines.push(`| ${translate('Total Scanned', lang)} | ${report.metrics.total_scanned} |`);
   lines.push(`| ${translate('Confirmed', lang)} | ${report.metrics.confirmed} |`);
+  if (report.metrics.deduplicated) {
+    lines.push(`| ${translate('Deduplicated', lang)} | ${report.metrics.deduplicated} |`);
+  }
   lines.push(`| ${translate('Rejected', lang)} | ${report.metrics.rejected} |`);
   lines.push(`| ${translate('Uncertain', lang)} | ${report.metrics.uncertain} |`);
   lines.push('');
@@ -778,8 +784,10 @@ export function formatAsSummary(report: ReviewReport): string {
   }
 
   // Metrics
+  const { total_scanned, confirmed, deduplicated, rejected } = report.metrics;
   lines.push(
-    `Scanned: ${report.metrics.total_scanned} | Confirmed: ${report.metrics.confirmed} | Rejected: ${report.metrics.rejected}`
+    `Scanned: ${total_scanned} | Confirmed: ${confirmed} | Rejected: ${rejected}` +
+      (deduplicated ? ` | Deduplicated: ${deduplicated}` : '')
   );
 
   return lines.join('\n');

@@ -185,8 +185,8 @@ export interface RawIssue {
 export interface SymbolLookup {
   /** Symbol name */
   name: string;
-  /** Lookup type */
-  type: 'definition' | 'reference';
+  /** Verbatim, non-empty validator label, usually 'definition' or 'reference'. */
+  type: string;
   /** Found locations */
   locations: string[];
 }
@@ -217,6 +217,8 @@ export interface ValidatedIssue extends RawIssue {
   final_confidence: number;
   /** Reason for rejection (if rejected) */
   rejection_reason?: string;
+  /** Original reviewer description when validation replaces the published description. */
+  original_description?: string;
   /** Revised description (if updated) */
   revised_description?: string;
   /** Revised severity (if updated) */
@@ -522,8 +524,10 @@ export interface PRContext {
 export interface ReviewMetrics {
   /** Total issues scanned (before validation) */
   total_scanned: number;
-  /** Issues confirmed after validation */
+  /** Confirmed findings kept in the final report */
   confirmed: number;
+  /** Issues merged into another reportable finding, not counted as rejected. */
+  deduplicated?: number;
   /** Issues rejected after validation */
   rejected: number;
   /** Issues with uncertain status */

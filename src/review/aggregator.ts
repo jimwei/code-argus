@@ -13,7 +13,13 @@ import {
   type IssueCategory,
   type ChecklistResult,
 } from './types.js';
-import { shouldIncludeIssueInFinalReport } from './high-signal-policy.js';
+import {
+  capStyleSeverity,
+  normalizeSeverity,
+  shouldIncludeIssueInFinalReport,
+} from './high-signal-policy.js';
+
+export { normalizeSeverity } from './high-signal-policy.js';
 
 /**
  * Options for aggregation
@@ -27,7 +33,7 @@ export interface AggregationOptions {
   minConfidence?: number;
   /** Sort order (default: severity-first) */
   sortBy?: 'severity' | 'confidence' | 'file' | 'category';
-  /** Apply default high-signal filtering policy (default: true) */
+  /** Apply default high-signal filtering (default: true); style severity is capped regardless. */
   applyHighSignalPolicy?: boolean;
 }
 
@@ -70,7 +76,7 @@ const SEVERITY_ORDER: Record<Severity, number> = {
 
 /**
  * Aggregate and process validated issues
- * Note: Issues are already deduplicated by the LLM-based deduplicator
+ * Semantic consolidation is separate from confidence and status filtering.
  */
 export function aggregateIssues(
   issues: ValidatedIssue[],
@@ -94,8 +100,10 @@ export function aggregateIssues(
     filtered = filtered.filter((issue) => issue.final_confidence >= opts.minConfidence);
   }
 
+  // Apply the severity cap before optional warning filtering and severity-based sorting.
+  filtered = filtered.map(capStyleSeverity);
   if (opts.applyHighSignalPolicy) {
-    filtered = filtered.filter((issue) => shouldIncludeIssueInFinalReport(issue));
+    filtered = filtered.filter(shouldIncludeIssueInFinalReport);
   }
 
   // Step 3: Sort
@@ -104,53 +112,25 @@ export function aggregateIssues(
 
 /**
  * Full aggregation with statistics
- * Note: Issues are already deduplicated by the LLM-based deduplicator
+ * Semantic consolidation is separate from confidence and status filtering.
  */
 export function aggregate(
   issues: ValidatedIssue[],
   checklists: ChecklistItem[],
   options?: AggregationOptions
 ): AggregationResult {
-  const opts = { ...DEFAULT_OPTIONS, ...options };
-  const totalInput = issues.length;
-
-  // Step 1: Filter by validation status
-  const rejectedCount = issues.filter((i) => i.validation_status === 'rejected').length;
-
-  let filtered = issues.filter((issue) => {
-    if (issue.validation_status === 'rejected' && !opts.includeRejected) {
-      return false;
-    }
-    if (issue.validation_status === 'uncertain' && !opts.includeUncertain) {
-      return false;
-    }
-    return true;
-  });
-
-  // Step 2: Filter by confidence
-  if (opts.minConfidence > 0) {
-    filtered = filtered.filter((issue) => issue.final_confidence >= opts.minConfidence);
-  }
-
-  if (opts.applyHighSignalPolicy) {
-    filtered = filtered.filter((issue) => shouldIncludeIssueInFinalReport(issue));
-  }
-
-  const afterFilter = filtered.length;
-
-  // Step 3: Sort
-  const sorted = sortIssues(filtered, opts.sortBy);
-
-  // Step 4: Aggregate checklists
-  const aggregatedChecklist = aggregateChecklists(checklists);
+  const aggregatedIssues = aggregateIssues(issues, options);
+  const rejectedCount = options?.includeRejected
+    ? 0
+    : issues.filter((i) => i.validation_status === 'rejected').length;
 
   return {
-    issues: sorted,
-    checklist: aggregatedChecklist,
+    issues: aggregatedIssues,
+    checklist: aggregateChecklists(checklists),
     stats: {
-      total_input: totalInput,
-      after_filter: afterFilter,
-      rejected_filtered: opts.includeRejected ? 0 : rejectedCount,
+      total_input: issues.length,
+      after_filter: aggregatedIssues.length,
+      rejected_filtered: rejectedCount,
     },
   };
 }
@@ -276,48 +256,6 @@ export function groupByFile(issues: ValidatedIssue[]): Map<string, ValidatedIssu
   }
 
   return groups;
-}
-
-/**
- * Severity normalization.
- *
- * `severity` is model-provided, so it can arrive out of enum: a category value
- * (`style`, `logic`, ...), different casing, or arbitrary text. Using such a
- * value as a `Record<Severity, ...>` key yields `undefined` and crashes the
- * report pipeline (`groupBySeverity`), so every severity consumer must
- * normalize first.
- */
-const SEVERITY_ALIASES: Record<string, Severity> = {
-  // Canonical values.
-  critical: 'critical',
-  error: 'error',
-  warning: 'warning',
-  suggestion: 'suggestion',
-  // Category values that models occasionally emit in the severity field.
-  style: 'suggestion',
-  maintainability: 'suggestion',
-  performance: 'warning',
-  logic: 'warning',
-  security: 'warning',
-  // Other common severities.
-  warn: 'warning',
-  info: 'suggestion',
-  minor: 'suggestion',
-  fatal: 'critical',
-  high: 'critical',
-};
-
-export function normalizeSeverity(value: unknown, fallback: Severity = 'warning'): Severity {
-  if (typeof value !== 'string') {
-    return fallback;
-  }
-
-  const key = value.trim().toLowerCase();
-  // hasOwnProperty 兜底：原型链上的属性（如 `toString`）不能被当成别名。
-  const alias = Object.prototype.hasOwnProperty.call(SEVERITY_ALIASES, key)
-    ? SEVERITY_ALIASES[key]
-    : undefined;
-  return alias ?? fallback;
 }
 
 /**

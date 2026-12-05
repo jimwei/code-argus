@@ -284,20 +284,23 @@ describe('streaming orchestrator max-turn handling', () => {
     expect((orchestrator as any).getInvocationIssueCount('logic-invocation-1')).toBe(1);
   });
 
-  it('treats a deduplicated report as output instead of a zero-issue run', async () => {
+  it('counts an identical retry submission as output without queuing a second copy', async () => {
     const orchestrator = new StreamingReviewOrchestrator({
       skipValidation: true,
       progressMode: 'silent',
     });
-    (orchestrator as any).realtimeDeduplicator = {
-      checkAndAdd: async () => ({
-        isDuplicate: true,
-        duplicateOf: { title: 'Existing issue' },
-        reason: 'same root cause',
-      }),
-    };
-    const toolsFactory = (agentType: string, invocationKey: string) =>
-      (orchestrator as any).createReportIssueRuntimeTools()(agentType, invocationKey);
+    const toolsFactory = (orchestrator as any).createReportIssueRuntimeTools();
+    await toolsFactory('logic-reviewer', 'dedup-invocation-1')[0].execute({
+      file: 'src/api/service.ts',
+      line_start: 18,
+      line_end: 21,
+      severity: 'warning',
+      category: 'logic',
+      title: 'Missing error handling',
+      description: 'The new API path swallows failures.',
+      suggestion: 'Handle and surface network failures.',
+      confidence: 0.9,
+    });
 
     await expect(
       (orchestrator as any).runStreamingAgent(
@@ -311,8 +314,8 @@ describe('streaming orchestrator max-turn handling', () => {
         'dedup-invocation-1'
       )
     ).rejects.toThrow('Turn budget exhausted');
-    expect((orchestrator as any).getInvocationIssueCount('dedup-invocation-1')).toBe(1);
-    expect((orchestrator as any).rawIssuesForSkipMode).toHaveLength(0);
+    expect((orchestrator as any).getInvocationIssueCount('dedup-invocation-1')).toBe(2);
+    expect((orchestrator as any).rawIssuesForSkipMode).toHaveLength(1);
   });
 
   it('retries a zero-issue max-turn agent with a larger budget and emits an agent error', async () => {

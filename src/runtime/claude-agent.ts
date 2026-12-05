@@ -209,16 +209,24 @@ export class ClaudeAgentRuntime implements AgentRuntime {
         })
       : await this.textClient.messages.create(request);
 
+    const text = extractClaudeText(response);
+    // A non-streaming Messages call returns one assistant turn, not phased messages.
+    // The stop reason distinguishes the final text from e.g. a draft followed by refusal.
     return {
-      text: extractClaudeText(response as { content: unknown[] }),
+      text,
+      completion:
+        text.trim() &&
+        (response.stop_reason === 'end_turn' || response.stop_reason === 'stop_sequence')
+          ? 'complete'
+          : 'incomplete',
       usage: response.usage
-          ? {
-              inputTokens: response.usage.input_tokens,
-              ...(response.usage.cache_read_input_tokens
-                ? { cachedInputTokens: response.usage.cache_read_input_tokens }
-                : {}),
-              outputTokens: response.usage.output_tokens,
-            }
+        ? {
+            inputTokens: response.usage.input_tokens,
+            ...(response.usage.cache_read_input_tokens
+              ? { cachedInputTokens: response.usage.cache_read_input_tokens }
+              : {}),
+            outputTokens: response.usage.output_tokens,
+          }
         : undefined,
     };
   }

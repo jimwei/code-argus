@@ -2,7 +2,7 @@
  * Streaming Review Orchestrator
  *
  * Coordinates the multi-agent code review process with real-time issue reporting.
- * Agents report issues via MCP tool, enabling immediate deduplication and validation.
+ * Agents report issues via MCP tool for immediate validation and final report deduplication.
  */
 
 import { z } from 'zod';
@@ -23,6 +23,8 @@ import {
 } from './types.js';
 import { createStandards } from './standards/index.js';
 import { aggregate } from './aggregator.js';
+import { deduplicateReportIssues } from './report-deduplicator.js';
+import { capStyleSeverity } from './high-signal-policy.js';
 import { calculateMetrics, generateReport } from './report.js';
 import {
   getDiffWithOptions,
@@ -80,7 +82,6 @@ import {
   type LoadedCustomAgent,
   type CustomAgentResult,
 } from './custom-agents/index.js';
-import { createRealtimeDeduplicator, type RealtimeDeduplicator } from './realtime-deduplicator.js';
 import { executeFixVerifier } from './fix-verifier.js';
 import type { FixVerificationSummary, PreviousReviewData } from './types.js';
 import { calculateRetryDelayMs, getRetryAfterMs, waitForRetry } from './retry-policy.js';
@@ -170,12 +171,11 @@ interface ExtendedProgressPrinter extends IProgressPrinter {
 /**
  * Streaming Review Orchestrator
  *
- * Uses MCP tools for real-time issue reporting with immediate deduplication and validation.
+ * Uses MCP tools for real-time validation, then merges reportable findings.
  */
 export class StreamingReviewOrchestrator {
   private options: typeof DEFAULT_OPTIONS;
   private streamingValidator?: StreamingValidator;
-  private realtimeDeduplicator?: RealtimeDeduplicator;
   private progress: ExtendedProgressPrinter;
   private rulesConfig: RulesConfig = EMPTY_RULES_CONFIG;
   private autoRejectedIssues: ValidatedIssue[] = [];
@@ -578,16 +578,6 @@ export class StreamingReviewOrchestrator {
 
       await this.attachDependencyContext(context, reviewRepoPath, diffFiles);
 
-      // Create realtime deduplicator with progress callbacks
-      this.realtimeDeduplicator = createRealtimeDeduplicator({
-        verbose: this.options.verbose,
-        onDeduplicated: (newIssue, existingIssue, reason) => {
-          this.progress.info(
-            `去重: "${newIssue.title}" 与 "${existingIssue.title}" 重复 (${reason})`
-          );
-        },
-      });
-
       // Create streaming validator with progress callbacks
       // Pass project rules so validator can use rule priority logic
       const projectRulesText = rulesToPromptText(this.rulesConfig);
@@ -834,25 +824,14 @@ export class StreamingReviewOrchestrator {
         const rejected = validatedIssues.filter((i) => i.validation_status === 'rejected').length;
         const uncertain = validatedIssues.length - confirmed - rejected;
 
-        // Get deduplication stats
-        const dedupStats = this.realtimeDeduplicator?.getStats();
-        const dedupInputTokens = dedupStats?.inputTokensUsed || 0;
-        const dedupCachedInputTokens = dedupStats?.cachedInputTokensUsed || 0;
-        const dedupOutputTokens = dedupStats?.outputTokensUsed || 0;
-        const dedupTokens = dedupStats?.tokensUsed || 0;
-        inputTokensUsed += dedupInputTokens;
-        cachedInputTokensUsed += dedupCachedInputTokens;
-        outputTokensUsed += dedupOutputTokens;
-        tokensUsed += dedupTokens;
-
         this.progress.validationSummary({
           total: validatedIssues.length,
           confirmed,
           rejected,
           uncertain,
           autoRejected: this.autoRejectedIssues.length,
-          deduplicated: dedupStats?.deduplicated || 0,
-          tokensUsed: validationTokens + dedupTokens,
+          deduplicated: 0, // Consolidation happens in the final report, not during validation.
+          tokensUsed: validationTokens,
           timeMs: Date.now() - startTime,
         });
       } else if (this.options.skipValidation) {
@@ -888,25 +867,22 @@ export class StreamingReviewOrchestrator {
         console.log('[StreamingOrchestrator] Aggregating results...');
       }
 
-      const aggregationResult = aggregate(validatedIssues, checklists);
-      const aggregatedIssues = aggregationResult.issues;
-      const aggregatedChecklist = aggregationResult.checklist;
+      const {
+        issues: aggregatedIssues,
+        checklist: aggregatedChecklist,
+        deduplicated,
+        usage,
+      } = await this.aggregateForReport(validatedIssues, checklists);
+      inputTokensUsed += usage.inputTokens;
+      cachedInputTokensUsed += usage.cachedInputTokens ?? 0;
+      outputTokensUsed += usage.outputTokens;
+      tokensUsed += usage.inputTokens + usage.outputTokens;
 
       const metrics = calculateMetrics(
-        validatedIssues.map((i) => ({
-          id: i.id,
-          file: i.file,
-          line_start: i.line_start,
-          line_end: i.line_end,
-          category: i.category,
-          severity: i.severity,
-          title: i.title,
-          description: i.description,
-          confidence: i.confidence,
-          source_agent: i.source_agent,
-        })),
+        validatedIssues,
         aggregatedIssues,
-        builtInSettled.status === 'fulfilled' ? diffFiles.length : 0
+        builtInSettled.status === 'fulfilled' ? diffFiles.length : 0,
+        deduplicated
       );
 
       const metadata = {
@@ -1227,16 +1203,6 @@ export class StreamingReviewOrchestrator {
 
       await this.attachDependencyContext(context, reviewRepoPath, diffFiles);
 
-      // Create realtime deduplicator with progress callbacks
-      this.realtimeDeduplicator = createRealtimeDeduplicator({
-        verbose: this.options.verbose,
-        onDeduplicated: (newIssue, existingIssue, reason) => {
-          this.progress.info(
-            `去重: "${newIssue.title}" 与 "${existingIssue.title}" 重复 (${reason})`
-          );
-        },
-      });
-
       // Create streaming validator with progress callbacks
       // Pass project rules so validator can use rule priority logic
       const projectRulesText = rulesToPromptText(this.rulesConfig);
@@ -1547,25 +1513,14 @@ export class StreamingReviewOrchestrator {
         const rejected = validatedIssues.filter((i) => i.validation_status === 'rejected').length;
         const uncertain = validatedIssues.length - confirmed - rejected;
 
-        // Get deduplication stats
-        const dedupStats = this.realtimeDeduplicator?.getStats();
-        const dedupInputTokens = dedupStats?.inputTokensUsed || 0;
-        const dedupCachedInputTokens = dedupStats?.cachedInputTokensUsed || 0;
-        const dedupOutputTokens = dedupStats?.outputTokensUsed || 0;
-        const dedupTokens = dedupStats?.tokensUsed || 0;
-        inputTokensUsed += dedupInputTokens;
-        cachedInputTokensUsed += dedupCachedInputTokens;
-        outputTokensUsed += dedupOutputTokens;
-        tokensUsed += dedupTokens;
-
         this.progress.validationSummary({
           total: validatedIssues.length,
           confirmed,
           rejected,
           uncertain,
           autoRejected: this.autoRejectedIssues.length,
-          deduplicated: dedupStats?.deduplicated || 0,
-          tokensUsed: validationTokens + dedupTokens,
+          deduplicated: 0, // Consolidation happens in the final report, not during validation.
+          tokensUsed: validationTokens,
           timeMs: Date.now() - startTime,
         });
       } else if (this.options.skipValidation) {
@@ -1601,25 +1556,22 @@ export class StreamingReviewOrchestrator {
         console.log('[StreamingOrchestrator] Aggregating results...');
       }
 
-      const aggregationResult = aggregate(validatedIssues, checklists);
-      const aggregatedIssues = aggregationResult.issues;
-      const aggregatedChecklist = aggregationResult.checklist;
+      const {
+        issues: aggregatedIssues,
+        checklist: aggregatedChecklist,
+        deduplicated,
+        usage,
+      } = await this.aggregateForReport(validatedIssues, checklists);
+      inputTokensUsed += usage.inputTokens;
+      cachedInputTokensUsed += usage.cachedInputTokens ?? 0;
+      outputTokensUsed += usage.outputTokens;
+      tokensUsed += usage.inputTokens + usage.outputTokens;
 
       const metrics = calculateMetrics(
-        validatedIssues.map((i) => ({
-          id: i.id,
-          file: i.file,
-          line_start: i.line_start,
-          line_end: i.line_end,
-          category: i.category,
-          severity: i.severity,
-          title: i.title,
-          description: i.description,
-          confidence: i.confidence,
-          source_agent: i.source_agent,
-        })),
+        validatedIssues,
         aggregatedIssues,
-        builtInSettled.status === 'fulfilled' ? diffFiles.length : 0
+        builtInSettled.status === 'fulfilled' ? diffFiles.length : 0,
+        deduplicated
       );
 
       const metadata = {
@@ -2146,6 +2098,33 @@ export class StreamingReviewOrchestrator {
     };
   }
 
+  private async aggregateForReport(issues: ValidatedIssue[], checklists: ChecklistItem[]) {
+    const aggregated = aggregate(issues, checklists);
+    const dedup = await deduplicateReportIssues(aggregated.issues, {
+      signal: this.options.abortController?.signal,
+    });
+    const { duplicates } = dedup;
+    const deduplicated = aggregated.issues.length - dedup.issues.length;
+    if (deduplicated > 0) {
+      this.progress.info(`报告去重: 合并 ${deduplicated} 条重复问题`);
+    }
+    return {
+      issues: dedup.issues,
+      checklist: aggregated.checklist.map((item) =>
+        item.related_issues
+          ? {
+              ...item,
+              related_issues: [
+                ...new Set(item.related_issues.map((id) => duplicates.get(id) ?? id)),
+              ],
+            }
+          : item
+      ),
+      deduplicated,
+      usage: dedup.usage ?? { inputTokens: 0, outputTokens: 0 },
+    };
+  }
+
   private async runSupplementalAgents(
     agents: LoadedCustomAgent[],
     context: ReviewContext,
@@ -2191,7 +2170,8 @@ export class StreamingReviewOrchestrator {
         onIssueRejected: (agent, title, reason) => {
           this.recordRejectedIssue(agent.id, title, reason);
         },
-        onIssueDiscovered: (issue) => {
+        onIssueDiscovered: (rawIssue) => {
+          const issue = capStyleSeverity(rawIssue);
           if (this.streamingValidator) {
             const rejected = this.streamingValidator.enqueue(issue);
             if (rejected) this.autoRejectedIssues.push(rejected);
@@ -2576,20 +2556,19 @@ export class StreamingReviewOrchestrator {
     additionalTools: RuntimeToolDefinition[] = []
   ): (agentType: ReviewerId, invocationKey: string) => RuntimeToolDefinition[] {
     const validator = this.streamingValidator;
-    const deduplicator = this.realtimeDeduplicator;
     const verbose = this.options.verbose;
     const skipValidation = this.options.skipValidation;
     const progress = this.progress;
     const langLabel = this.options.language === 'en' ? 'English' : 'Chinese';
-    // This factory is shared by attempts of one reviewer batch. Keep accepted findings
-    // idempotent across a restart even when semantic deduplication is unavailable.
+    // Suppress only identical submissions across retries. Semantic merging waits until
+    // validation so a rejected first report cannot hide a later confirmed one.
     const acceptedReports = new Map<string, string>();
 
     return (agentType: ReviewerId, invocationKey: string): RuntimeToolDefinition[] => [
       {
         name: 'report_issue',
         description: `Report a discovered code issue. Call this for EACH issue found during review.
-The issue will be checked for duplicates and validated automatically.
+The issue will be validated automatically. Confirmed duplicates are merged in the final report.
 Write all text (title, description, suggestion) in ${langLabel}.`,
         inputSchema: {
           file: z
@@ -2741,8 +2720,12 @@ Write all text (title, description, suggestion) in ${langLabel}.`,
             args.line_start,
             args.line_end,
             args.category,
+            args.severity,
+            args.confidence,
             args.title,
             args.description,
+            args.suggestion,
+            args.code_snippet,
           ]);
           const previousId = acceptedReports.get(reportKey);
           if (previousId) {
@@ -2753,7 +2736,7 @@ Write all text (title, description, suggestion) in ${langLabel}.`,
             };
           }
 
-          const rawIssue: RawIssue = {
+          const rawIssue = capStyleSeverity<RawIssue>({
             id: issueId,
             file,
             line_start: args.line_start,
@@ -2766,21 +2749,7 @@ Write all text (title, description, suggestion) in ${langLabel}.`,
             code_snippet: args.code_snippet,
             confidence: args.confidence,
             source_agent: agentType,
-          };
-
-          if (deduplicator) {
-            const dedupResult = await deduplicator.checkAndAdd(rawIssue);
-            if (dedupResult.isDuplicate) {
-              return {
-                content: [
-                  {
-                    type: 'text' as const,
-                    text: `Issue deduplicated (ID: ${issueId})\nDuplicate of: ${dedupResult.duplicateOf?.title}\nReason: ${dedupResult.reason || 'same root cause'}`,
-                  },
-                ],
-              };
-            }
-          }
+          });
 
           const currentCount = this.issueCountByAgent.get(agentType) || 0;
           this.issueCountByAgent.set(agentType, currentCount + 1);
@@ -3315,11 +3284,6 @@ Write all text (title, description, suggestion) in ${langLabel}.`,
 
       const confirmed = validatedIssues.filter((i) => i.validation_status === 'confirmed').length;
       const rejected = validatedIssues.filter((i) => i.validation_status === 'rejected').length;
-      const dedupStats = this.realtimeDeduplicator?.getStats();
-      totalInputTokens += dedupStats?.inputTokensUsed || 0;
-      totalCachedInputTokens += dedupStats?.cachedInputTokensUsed || 0;
-      totalOutputTokens += dedupStats?.outputTokensUsed || 0;
-      totalTokens += dedupStats?.tokensUsed || 0;
       this.progress.success(`验证完成: ${confirmed} 确认, ${rejected} 拒绝`);
     } else if (this.options.skipValidation) {
       // Use raw issues when validation is skipped
@@ -3341,28 +3305,25 @@ Write all text (title, description, suggestion) in ${langLabel}.`,
 
     if (this.options.reviewMode === 'fast')
       validatedIssues = this.filterIssuesByDiffScope(validatedIssues, diffFiles);
-    const aggregationResult = aggregate(validatedIssues, allChecklists);
-    const aggregatedIssues = aggregationResult.issues;
-    const aggregatedChecklist = aggregationResult.checklist;
+    const {
+      issues: aggregatedIssues,
+      checklist: aggregatedChecklist,
+      deduplicated,
+      usage,
+    } = await this.aggregateForReport(validatedIssues, allChecklists);
+    totalInputTokens += usage.inputTokens;
+    totalCachedInputTokens += usage.cachedInputTokens ?? 0;
+    totalOutputTokens += usage.outputTokens;
+    totalTokens += usage.inputTokens + usage.outputTokens;
 
     const metrics = calculateMetrics(
-      validatedIssues.map((i) => ({
-        id: i.id,
-        file: i.file,
-        line_start: i.line_start,
-        line_end: i.line_end,
-        category: i.category,
-        severity: i.severity,
-        title: i.title,
-        description: i.description,
-        confidence: i.confidence,
-        source_agent: i.source_agent,
-      })),
+      validatedIssues,
       aggregatedIssues,
       segmentResults.reduce(
         (count, entry) => count + (entry.result ? entry.segment.files.length : 0),
         0
-      )
+      ),
+      deduplicated
     );
 
     const endTime = Date.now();

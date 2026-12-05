@@ -23,7 +23,7 @@ This branch adds the first production-ready dual runtime foundation:
 - Large PR segmentation, with each segment's File Change Analysis limited to files in that segment's diff
 - Multi-round validation to reduce false positives
 - Fast review mode for lower-latency feedback
-- Realtime deduplication with rule-based filtering plus semantic verification
+- Streaming validation and post-validation deduplication
 - Incremental review by branch or commit range
 - Project standards extraction from ESLint, TypeScript, and Prettier config
 - Custom rules, custom agents, and `.argusignore`
@@ -637,6 +637,16 @@ The standard review flow is:
 4. Validate candidate issues
 5. Optionally verify previously reported issues
 6. Aggregate, deduplicate, and emit the final report
+
+The final report merges exact duplicate findings and makes one bounded semantic check
+for likely duplicates, prioritizing blockers and limiting comparisons from each location.
+Semantic merging requires a completed provider response and the complete evidence for
+both findings. If the check does not fit the budget, is inconclusive, or would discard a
+security classification, the findings remain separate. Report metrics count scanned
+candidates before merging and report merged duplicates separately. A finding categorized
+as `style` is at most a warning,
+even when the reviewer configured a higher default severity. Report concrete
+functional, security, or performance regressions under the corresponding category.
 
 ## Project Structure
 

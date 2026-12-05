@@ -25,7 +25,7 @@ import {
 } from './constants.js';
 import { extractJSON } from './utils/json-parser.js';
 import { buildValidationSystemPrompt } from './prompts/validation.js';
-import { getHighSignalValidationPolicy } from './high-signal-policy.js';
+import { capStyleSeverity, getHighSignalValidationPolicy } from './high-signal-policy.js';
 import { createRepoContextTools } from '../runtime/repo-context-tools.js';
 import type { FrontendDependencyContext } from './dependency-context/types.js';
 import { formatFrontendDependencyContext } from './dependency-context/extractor.js';
@@ -301,7 +301,8 @@ export class StreamingValidator {
    */
   enqueue(issue: RawIssue): ValidatedIssue | null {
     const file = typeof issue.file === 'string' ? issue.file.trim() : '';
-    const normalizedIssue = file === issue.file ? issue : { ...issue, file };
+    // Apply the cap before the confidence gate so style cannot take the critical bypass.
+    const normalizedIssue = capStyleSeverity(file === issue.file ? issue : { ...issue, file });
 
     // Notify issue discovered
     this.options.callbacks?.onIssueDiscovered?.(normalizedIssue);
@@ -547,9 +548,11 @@ export class StreamingValidator {
 
   private completeIssue(session: FileSession, issue: ValidatedIssue): void {
     if (session.results.some((result) => result.id === issue.id)) return;
-    session.results.push(issue);
+    // The validator may revise severity; cap it again before results or callbacks expose it.
+    const cappedIssue = capStyleSeverity(issue);
+    session.results.push(cappedIssue);
     this.completedCount++;
-    this.options.callbacks?.onIssueValidated?.(issue);
+    this.options.callbacks?.onIssueValidated?.(cappedIssue);
     this.options.onProgress?.(
       this.completedCount,
       this.totalEnqueued,
@@ -1546,7 +1549,10 @@ ${codeSnippet ? `**代码片段**:\n\`\`\`\n${codeSnippet}\n\`\`\`` : ''}
           reasoning: parsed.grounding_evidence?.reasoning ?? parsed.reasoning ?? '',
         },
         rejection_reason: parsed.rejection_reason,
-        revised_description: parsed.revised_description,
+        revised_description:
+          typeof parsed.revised_description === 'string' && parsed.revised_description.trim()
+            ? parsed.revised_description
+            : undefined,
         revised_severity: revisedSeverity,
       };
     } catch {
@@ -1568,6 +1574,10 @@ ${codeSnippet ? `**代码片段**:\n\`\`\`\n${codeSnippet}\n\`\`\`` : ''}
       severity: response.revised_severity ?? issue.severity,
       title: issue.title,
       description: response.revised_description ?? issue.description,
+      ...(response.revised_description !== undefined &&
+      response.revised_description !== issue.description
+        ? { original_description: issue.description }
+        : {}),
       suggestion: issue.suggestion,
       code_snippet: issue.code_snippet,
       confidence: issue.confidence,
@@ -1673,6 +1683,10 @@ ${codeSnippet ? `**代码片段**:\n\`\`\`\n${codeSnippet}\n\`\`\`` : ''}
       severity: lastResponse.revised_severity ?? issue.severity,
       title: issue.title,
       description: lastResponse.revised_description ?? issue.description,
+      ...(lastResponse.revised_description !== undefined &&
+      lastResponse.revised_description !== issue.description
+        ? { original_description: issue.description }
+        : {}),
       suggestion: issue.suggestion,
       code_snippet: issue.code_snippet,
       confidence: issue.confidence,
