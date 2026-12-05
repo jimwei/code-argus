@@ -51,8 +51,11 @@ export interface RuntimeGenerateTextOptions {
 }
 
 export interface RuntimeGenerateTextResult {
+  /** Best-effort provider text unless completion explicitly confirms final-answer provenance. */
   text: string;
   usage?: RuntimeUsage;
+  /** 'complete' means the provider confirmed that text is the normally finished final answer. */
+  completion?: 'complete' | 'incomplete';
 }
 
 export interface RuntimeAssistantTextEvent {

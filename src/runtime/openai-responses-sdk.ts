@@ -12,6 +12,7 @@ import type { Reasoning } from 'openai/resources/shared';
 import { z, toJSONSchema } from 'zod';
 
 import type { ArgusRuntimeConfig } from '../config/env.js';
+import { createOpenAITextProvenance } from './openai-completion.js';
 import type {
   AgentRuntime,
   RuntimeExecuteOptions,
@@ -748,7 +749,8 @@ async function createOpenAIStreamSnapshot(
   client: OpenAI,
   request: OpenAIResponseRequest,
   signal?: AbortSignal,
-  onUsage?: (usage: RuntimeUsage | undefined) => void
+  onUsage?: (usage: RuntimeUsage | undefined) => void,
+  onEvent?: (event: ResponseStreamEvent, priorSnapshot: OpenAIResponse | undefined) => void
 ): Promise<OpenAIResponse> {
   const watchdog = createStreamIdleWatchdog(signal);
   let snapshot: OpenAIResponse | undefined;
@@ -767,6 +769,7 @@ async function createOpenAIStreamSnapshot(
     )) as OpenAIResponseStream;
 
     for await (const event of watchdog.wrap(stream)) {
+      onEvent?.(event, snapshot);
       switch (event.type) {
         case 'response.created':
         case 'response.in_progress':
@@ -1057,11 +1060,27 @@ export class OpenAIResponsesSdkRuntime implements AgentRuntime {
     while (true) {
       throwIfAborted(signal);
       let response: OpenAIResponse;
+      let priorTerminalText: string | undefined;
+      const provenance = createOpenAITextProvenance();
       attempts++;
       try {
-        response = await createOpenAIStreamSnapshot(this.client, request, signal, (spent) => {
-          usage = mergeUsage(usage, spent);
-        });
+        response = await createOpenAIStreamSnapshot(
+          this.client,
+          request,
+          signal,
+          (spent) => {
+            usage = mergeUsage(usage, spent);
+          },
+          (event, priorSnapshot) => {
+            provenance.observe(event);
+            if (
+              priorSnapshot &&
+              (event.type === 'response.completed' || event.type === 'response.incomplete')
+            ) {
+              priorTerminalText = getResponseText(priorSnapshot);
+            }
+          }
+        );
       } catch (error) {
         throwIfAborted(signal, error);
         if (attempts > DEFAULT_PROVIDER_MAX_RETRIES) {
@@ -1094,8 +1113,12 @@ export class OpenAIResponsesSdkRuntime implements AgentRuntime {
         continue;
       }
 
-      const text = getResponseText(response);
-      if (text) return { text, usage };
+      const finalText = provenance.finalText();
+      if (finalText) return { text: finalText, usage, completion: 'complete' };
+      // A skinny or contradictory terminal snapshot can hide streamed text.
+      // Preserve it for best effort only, never as evidence of completion.
+      const text = getResponseText(response) ?? priorTerminalText;
+      if (text) return { text, usage, completion: 'incomplete' };
       const escalated =
         !retriedOutputBudget && request.max_output_tokens
           ? escalateMaxOutputTokens(request.max_output_tokens)

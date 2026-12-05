@@ -28,6 +28,7 @@ vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
 }));
 
 import { createStreamingValidator } from '../../src/review/streaming-validator.js';
+import type { RawIssue } from '../../src/review/types.js';
 
 describe('streaming validator runtime bridge', () => {
   const tempDirs: string[] = [];
@@ -1595,6 +1596,156 @@ describe('streaming validator runtime bridge', () => {
     });
     expect(createRuntimeFromEnvMock).toHaveBeenCalledTimes(1);
   });
+
+  it.each(['error', 'critical'] as const)(
+    'auto-rejects low-confidence style %s findings before opening a runtime session',
+    (severity) => {
+      const validator = createStreamingValidator({ repoPath: 'C:\\repo' });
+      const rejected = validator.enqueue({
+        id: 'style-with-blocker-severity',
+        file: 'src/ui/card.tsx',
+        line_start: 20,
+        line_end: 24,
+        category: 'style',
+        severity,
+        title: 'Extract nested condition for readability',
+        description: 'The nested condition is harder to scan quickly.',
+        confidence: 0.7,
+        source_agent: 'style-reviewer',
+      });
+
+      expect(rejected).toMatchObject({
+        severity: 'warning',
+        validation_status: 'rejected',
+      });
+      expect(createRuntimeFromEnvMock).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([
+    { rounds: 1, revision: 'error' },
+    { rounds: 2, revision: 'critical' },
+  ])(
+    'caps style severity upgrades after $rounds validation round(s)',
+    async ({ rounds, revision }) => {
+      const onIssueValidated = vi.fn();
+      createRuntimeFromEnvMock.mockReturnValue({
+        kind: 'openai-responses',
+        config: { models: { validator: 'gpt-5.3-codex' } },
+        execute: executeMock.mockImplementation(({ prompt }) => ({
+          async *[Symbol.asyncIterator]() {
+            for await (const _ of prompt) {
+              yield {
+                type: 'result',
+                status: 'success',
+                text: JSON.stringify({
+                  validation_status: 'confirmed',
+                  final_confidence: 0.9,
+                  revised_severity: revision,
+                }),
+              };
+            }
+          },
+          close: closeMock,
+        })),
+      });
+      const validator = createStreamingValidator({
+        repoPath: 'C:\\repo',
+        challengeMode: rounds > 1,
+        maxChallengeRounds: rounds,
+        callbacks: { onIssueValidated },
+      });
+      const styleIssue: RawIssue = {
+        id: 'style',
+        file: 'src/ui/card.tsx',
+        line_start: 20,
+        line_end: 24,
+        category: 'style',
+        severity: 'warning',
+        title: 'Extract nested condition for readability',
+        description: 'The nested condition is harder to scan quickly.',
+        confidence: 0.9,
+        source_agent: 'style-reviewer',
+      };
+      expect(validator.enqueue(styleIssue)).toBeNull();
+      expect(validator.enqueue({ ...styleIssue, id: 'logic', category: 'logic' })).toBeNull();
+
+      const { issues } = await validator.flush();
+
+      const styleResult = expect.objectContaining({
+        id: 'style',
+        severity: 'warning',
+        validation_status: 'confirmed',
+      });
+      const logicResult = expect.objectContaining({
+        id: 'logic',
+        severity: revision,
+        validation_status: 'confirmed',
+      });
+      expect(issues).toEqual([styleResult, logicResult]);
+      expect(onIssueValidated).toHaveBeenNthCalledWith(1, styleResult);
+      expect(onIssueValidated).toHaveBeenNthCalledWith(2, logicResult);
+    }
+  );
+
+  it.each([
+    {
+      revised: { summary: 'Structured explanation' },
+      expected: 'Original description.',
+      rounds: 1,
+    },
+    { revised: '   ', expected: 'Original description.', rounds: 1 },
+    { revised: 'Revised description.', expected: 'Revised description.', rounds: 1 },
+    { revised: 'Revised description.', expected: 'Revised description.', rounds: 2 },
+  ])(
+    'uses a valid revised description while retaining original evidence ($rounds round(s), $revised)',
+    async ({ revised, expected, rounds }) => {
+      createRuntimeFromEnvMock.mockReturnValue({
+        kind: 'openai-responses',
+        config: { models: { validator: 'gpt-5.3-codex' } },
+        execute: executeMock.mockImplementation(({ prompt }) => ({
+          async *[Symbol.asyncIterator]() {
+            for await (const _ of prompt) {
+              yield {
+                type: 'result',
+                status: 'success',
+                text: JSON.stringify({
+                  validation_status: 'confirmed',
+                  final_confidence: 0.95,
+                  revised_description: revised,
+                }),
+              };
+            }
+          },
+          close: closeMock,
+        })),
+      });
+      const validator = createStreamingValidator({
+        repoPath: 'C:\\repo',
+        challengeMode: rounds > 1,
+        maxChallengeRounds: rounds,
+      });
+      validator.enqueue({
+        id: 'validated-desc',
+        file: 'src/input.ts',
+        line_start: 3,
+        line_end: 4,
+        category: 'logic',
+        severity: 'error',
+        title: 'The handler skips validation',
+        description: 'Original description.',
+        confidence: 0.95,
+        source_agent: 'logic-reviewer',
+      });
+      const { issues } = await validator.flush();
+      expect(issues).toMatchObject([
+        { id: 'validated-desc', description: expected, validation_status: 'confirmed' },
+      ]);
+      expect(issues[0]?.original_description).toBe(
+        expected === 'Original description.' ? undefined : 'Original description.'
+      );
+    }
+  );
 
   it('aggregates cached validator tokens and forwards the validator reasoning effort', async () => {
     createRuntimeFromEnvMock.mockReturnValue({

@@ -409,6 +409,7 @@ describe('runtime execution', () => {
 
   it('generates plain text through the Claude runtime abstraction', async () => {
     anthropicMessagesCreateMock.mockResolvedValue({
+      stop_reason: 'end_turn',
       content: [
         {
           type: 'text',
@@ -454,6 +455,7 @@ describe('runtime execution', () => {
     });
     expect(result).toEqual({
       text: '{"agents":["logic-reviewer"]}',
+      completion: 'complete',
       usage: {
         inputTokens: 6,
         outputTokens: 4,
@@ -2531,6 +2533,7 @@ describe('runtime execution', () => {
     );
     expect(result).toEqual({
       text: 'runtime text output',
+      completion: 'complete',
       usage: {
         inputTokens: 10,
         outputTokens: 4,
@@ -2836,6 +2839,7 @@ describe('runtime execution', () => {
     );
     expect(result).toEqual({
       text: 'runtime text output',
+      completion: 'complete',
       usage: {
         inputTokens: 12,
         outputTokens: 4,
@@ -2943,6 +2947,7 @@ describe('runtime execution', () => {
     );
     expect(result).toEqual({
       text: 'runtime text output',
+      completion: 'complete',
       usage: {
         inputTokens: 14,
         outputTokens: 4,
@@ -3041,6 +3046,7 @@ describe('runtime execution', () => {
     );
     expect(result).toEqual({
       text: 'runtime text output',
+      completion: 'complete',
       usage: {
         inputTokens: 2400,
         outputTokens: 1064,
@@ -3873,6 +3879,59 @@ describe('OpenAI SDK provider recovery', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it.each([
+    { type: 'response.completed', status: 'completed', completion: 'complete' },
+    { type: 'response.completed', status: undefined, completion: 'complete' },
+    { type: 'response.completed', status: 'in_progress', completion: 'incomplete' },
+    { type: 'response.completed', status: 'unknown', completion: 'incomplete' },
+    { type: 'response.completed', status: 'incomplete', completion: 'incomplete' },
+    {
+      type: 'response.completed',
+      status: 'completed',
+      reason: 'max_output_tokens',
+      completion: 'incomplete',
+    },
+    {
+      type: 'response.incomplete',
+      status: 'incomplete',
+      reason: 'max_output_tokens',
+      completion: 'incomplete',
+    },
+    { type: 'response.incomplete', status: undefined, completion: 'incomplete' },
+    { type: 'response.incomplete', status: 'completed', completion: 'incomplete' },
+    { type: 'response.failed', status: 'completed', completion: 'incomplete' },
+  ])('classifies SDK $type with status $status as $completion', async (terminal) => {
+    const text = '{"groups":[]}';
+    const usage = { input_tokens: 7, output_tokens: 2 };
+    const create = vi.fn(() =>
+      createAsyncStream([
+        { type: 'response.created', response: { id: 'json', status: 'in_progress', usage } },
+        {
+          type: 'response.output_item.added',
+          output_index: 0,
+          item: { id: 'msg_1', type: 'message', role: 'assistant', content: [] },
+        },
+        { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: text },
+        { type: 'response.output_text.done', output_index: 0, content_index: 0, text },
+        {
+          type: terminal.type,
+          response: {
+            id: 'json',
+            ...(terminal.status === undefined ? {} : { status: terminal.status }),
+            ...(terminal.reason ? { incomplete_details: { reason: terminal.reason } } : {}),
+          },
+        },
+      ])
+    );
+
+    await expect(runtimeFor(create).generateText({ prompt: 'Return JSON' })).resolves.toEqual({
+      text,
+      completion: terminal.completion,
+      usage: { inputTokens: 7, outputTokens: 2 },
+    });
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
   it('recovers text generation after a completed empty response', async () => {
     const create = vi
       .fn()
@@ -3890,6 +3949,7 @@ describe('OpenAI SDK provider recovery', () => {
 
     expect(result).toEqual({
       text: 'Done',
+      completion: 'complete',
       usage: { inputTokens: 40, outputTokens: 7 },
     });
     expect(create).toHaveBeenCalledTimes(2);
@@ -3942,6 +4002,7 @@ describe('OpenAI SDK provider recovery', () => {
     expect(create).toHaveBeenCalledTimes(3);
     expect(result).toEqual({
       text: 'Done',
+      completion: 'complete',
       usage: { inputTokens: 45, outputTokens: 8 },
     });
   });
@@ -4188,6 +4249,7 @@ describe('OpenAI SDK provider recovery', () => {
       .mockImplementationOnce(success);
     expect(await finishRetries(runtimeFor(create).generateText({ prompt: 'Summary' }))).toEqual({
       text: 'Done',
+      completion: 'complete',
       usage: { inputTokens: 41, outputTokens: 5 },
     });
   });

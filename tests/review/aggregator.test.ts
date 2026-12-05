@@ -6,6 +6,7 @@ import {
   groupByFile,
   groupBySeverity,
   normalizeSeverity,
+  type AggregationOptions,
 } from '../../src/review/aggregator.js';
 import type { ValidatedIssue, ChecklistItem } from '../../src/review/types.js';
 
@@ -218,6 +219,83 @@ describe('aggregate', () => {
     expect(result.checklist).toHaveLength(2);
     const check1 = result.checklist.find((c) => c.id === 'check-1');
     expect(check1?.result).toBe('fail'); // fail > pass
+  });
+});
+
+describe.each([
+  { name: 'aggregateIssues', publish: aggregateIssues },
+  {
+    name: 'aggregate',
+    publish: (issues: ValidatedIssue[], options?: AggregationOptions) =>
+      aggregate(issues, [], options).issues,
+  },
+])('$name style severity policy', ({ publish }) => {
+  it('caps style before warning confidence filtering and severity sorting', () => {
+    const styleCritical = createMockIssue({
+      id: 'style-critical',
+      category: 'style',
+      severity: 'critical',
+      final_confidence: 0.99,
+    });
+    const styleError = createMockIssue({
+      id: 'style-error',
+      category: 'style',
+      severity: 'error',
+      final_confidence: 0.8,
+    });
+    const result = publish([
+      styleCritical,
+      styleError,
+      createMockIssue({
+        ...styleCritical,
+        id: 'low-confidence-style',
+        final_confidence: 0.79,
+      }),
+      createMockIssue({
+        id: 'style-alias',
+        category: 'Formatting' as ValidatedIssue['category'],
+        severity: ' HIGH ' as ValidatedIssue['severity'],
+        final_confidence: 0.79,
+      }),
+      createMockIssue({ id: 'security', category: 'security', severity: 'critical' }),
+      createMockIssue({ id: 'performance', category: 'performance', severity: 'critical' }),
+      createMockIssue({
+        id: 'logic',
+        category: 'logic',
+        severity: 'error',
+        source_agent: 'style-reviewer',
+      }),
+      createMockIssue({ id: 'maintainability', category: 'maintainability', severity: 'error' }),
+    ]);
+
+    expect(result.map(({ id, severity }) => [id, severity])).toEqual([
+      ['security', 'critical'],
+      ['performance', 'critical'],
+      ['logic', 'error'],
+      ['maintainability', 'error'],
+      ['style-critical', 'warning'],
+      ['style-error', 'warning'],
+    ]);
+    expect(styleCritical.severity).toBe('critical');
+    expect(styleError.severity).toBe('error');
+  });
+
+  it('still caps pending style findings when high-signal filtering is disabled', () => {
+    const pendingStyle = createMockIssue({
+      id: 'style-skip-validation',
+      category: 'style',
+      severity: 'critical',
+      validation_status: 'pending',
+      final_confidence: 0.7,
+    });
+
+    const highConfidenceStyle = { ...pendingStyle, final_confidence: 0.9 };
+    expect(publish([pendingStyle, highConfidenceStyle])).toEqual([
+      { ...highConfidenceStyle, severity: 'warning' },
+    ]);
+    expect(publish([pendingStyle], { applyHighSignalPolicy: false })).toEqual([
+      { ...pendingStyle, severity: 'warning' },
+    ]);
   });
 });
 
