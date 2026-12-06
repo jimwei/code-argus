@@ -271,6 +271,214 @@ it.each([false, true])(
   }
 );
 
+it.each([false, true])(
+  'keeps a diff-commentable duplicate anchor in normal mode (segmented: %s)',
+  async (segmented) => {
+    mocks.segmented = segmented;
+    const changedFile = files[0]!;
+    const originalPath = changedFile.path;
+    const originalChangedLines = changedFile.changedLines;
+    changedFile.path = 'plugins/components/input/runtime/index.tsx';
+    changedFile.changedLines = [20];
+    const inDiff = {
+      id: 'diff-anchor',
+      file: changedFile.path,
+      line_start: 20,
+      line_end: 22,
+      category: 'logic',
+      severity: 'error',
+      title: 'Enter no longer dispatches saved input actions',
+      description: 'Removing the shared event prevents registered handlers from running.',
+      confidence: 0.9,
+      source_agent: 'custom:primary',
+      validation_status: 'confirmed',
+      grounding_evidence: {
+        checked_files: [],
+        checked_symbols: [],
+        related_context: '',
+        reasoning: '',
+      },
+      final_confidence: 0.9,
+    } satisfies ValidatedIssue;
+    const outsideDiff = {
+      ...inDiff,
+      id: 'outside-diff',
+      file: 'plugins/components/input/runtime/TextAreaWrapper.tsx',
+      title: 'Saved input actions stop firing after Enter',
+      description: 'The removed event dispatch prevents registered handlers from running.',
+      source_agent: 'custom:extra',
+      final_confidence: 0.99,
+    } satisfies ValidatedIssue;
+    const queued: ValidatedIssue[] = [];
+    mocks.validator.mockReturnValue({
+      enqueue: (issue: ValidatedIssue) => {
+        queued.push(issue.title === inDiff.title ? inDiff : outsideDiff);
+        return null;
+      },
+      flush: async () => ({
+        issues: queued,
+        inputTokensUsed: 0,
+        cachedInputTokensUsed: 0,
+        outputTokensUsed: 0,
+        tokensUsed: 0,
+      }),
+    });
+    mocks.execute.mockImplementation((options: RuntimeExecuteOptions) => ({
+      async *[Symbol.asyncIterator]() {
+        if (!segmented || String(options.prompt).includes(`+${changedFile.path}`)) {
+          await options.tools!.find((tool) => tool.name === 'report_issue')!.execute(inDiff);
+        }
+        yield { type: 'result', status: 'success', usage: { inputTokens: 1, outputTokens: 1 } };
+      },
+      close: async () => {},
+    }));
+    let customSegment = 0;
+    mocks.custom.mockImplementation(async (agents: LoadedCustomAgent[], _options, callbacks) =>
+      agents.map((agent) => {
+        callbacks.onAgentStart?.(agent);
+        const currentSegment = customSegment++;
+        const issues = !segmented || currentSegment === 0 ? [outsideDiff] : [];
+        issues.forEach((issue) => callbacks.onIssueDiscovered(issue));
+        const result = {
+          agent_id: agent.id,
+          agent_name: agent.name,
+          issues,
+          execution_time_ms: 1,
+          ...usage,
+        };
+        callbacks.onAgentComplete?.(agent, result);
+        return result;
+      })
+    );
+    mocks.generateText.mockResolvedValue({
+      text: JSON.stringify({ duplicatePairs: [1] }),
+      completion: 'complete',
+      usage: { inputTokens: 3, outputTokens: 1 },
+    });
+
+    try {
+      const { orchestrator } = await fixture({ reviewMode: 'normal' });
+      const report = await review(orchestrator);
+      expect(mocks.execute).toHaveBeenCalled();
+      expect(queued.map((issue) => issue.title).sort()).toEqual(
+        [inDiff.title, outsideDiff.title].sort()
+      );
+      expect(mocks.generateText).toHaveBeenCalledOnce();
+      const prompt = mocks.generateText.mock.calls[0]![0].prompt;
+      const promptLines = prompt.split('\n');
+      const details = JSON.parse(promptLines.at(-2)!.slice('Findings: '.length));
+      const [[, keep]] = JSON.parse(
+        promptLines.at(-1)!.slice('Pairs (number, keep ID, possible duplicate ID): '.length)
+      );
+      expect(details.find((detail: { id: number }) => detail.id === keep)?.file).toBe(
+        changedFile.path
+      );
+      expect(report.issues).toHaveLength(1);
+      expect(report.issues[0]?.id).toBe('diff-anchor');
+      expect(report.issues[0]?.file).toBe(changedFile.path);
+      expect(report.metrics).toMatchObject({ total_scanned: 2, confirmed: 1, deduplicated: 1 });
+    } finally {
+      changedFile.path = originalPath;
+      changedFile.changedLines = originalChangedLines;
+      mocks.segmented = false;
+    }
+  }
+);
+
+it.each([
+  { id: 'outside-critical', category: 'logic' as const, severity: 'critical' as const },
+  { id: 'outside-security', category: 'security' as const, severity: 'error' as const },
+])(
+  'keeps a higher-priority $id outside the diff alongside the diff anchor',
+  async ({ id, category, severity }) => {
+    const changedFile = files[0]!;
+    const originalPath = changedFile.path;
+    const originalChangedLines = changedFile.changedLines;
+    changedFile.path = 'plugins/components/input/runtime/index.tsx';
+    changedFile.changedLines = [20];
+    const inDiff: ValidatedIssue = {
+      id: 'diff-error',
+      file: changedFile.path,
+      line_start: 20,
+      line_end: 22,
+      category: 'logic',
+      severity: 'error',
+      title: 'Enter no longer dispatches saved input actions',
+      description: 'Removing the shared event prevents registered handlers from running.',
+      confidence: 0.95,
+      final_confidence: 0.95,
+      validation_status: 'confirmed',
+      source_agent: 'custom:primary',
+      grounding_evidence: {
+        checked_files: [],
+        checked_symbols: [],
+        related_context: '',
+        reasoning: '',
+      },
+    };
+    const outside: ValidatedIssue = {
+      ...inDiff,
+      id,
+      file: 'plugins/components/input/runtime/TextAreaWrapper.tsx',
+      category,
+      severity,
+      source_agent: 'custom:extra',
+    };
+    const issues = [inDiff, outside];
+    mocks.validator.mockReturnValue({
+      enqueue: vi.fn(),
+      flush: async () => ({
+        issues,
+        inputTokensUsed: 0,
+        cachedInputTokensUsed: 0,
+        outputTokensUsed: 0,
+        tokensUsed: 0,
+      }),
+    });
+    mocks.execute.mockImplementation((options: RuntimeExecuteOptions) => ({
+      async *[Symbol.asyncIterator]() {
+        if (String(options.prompt).includes(`+${changedFile.path}`)) {
+          await options.tools!.find((tool) => tool.name === 'report_issue')!.execute(inDiff);
+        }
+        yield { type: 'result', status: 'success' };
+      },
+      close: async () => {},
+    }));
+    mocks.custom.mockImplementation(async (agents: LoadedCustomAgent[], _options, callbacks) =>
+      agents.map((agent) => {
+        callbacks.onAgentStart?.(agent);
+        callbacks.onIssueDiscovered(outside);
+        const result = {
+          agent_id: agent.id,
+          agent_name: agent.name,
+          issues: [outside],
+          execution_time_ms: 1,
+          ...usage,
+        };
+        callbacks.onAgentComplete?.(agent, result);
+        return result;
+      })
+    );
+    mocks.generateText.mockResolvedValue({
+      text: JSON.stringify({ duplicatePairs: [1] }),
+      completion: 'complete',
+    });
+
+    try {
+      const { orchestrator } = await fixture({ reviewMode: 'normal' });
+      const report = await review(orchestrator);
+      expect(mocks.generateText).not.toHaveBeenCalled();
+      expect(report.issues).toHaveLength(2);
+      expect(report.issues.map((issue) => issue.id)).toEqual(
+        expect.arrayContaining([inDiff.id, id])
+      );
+    } finally {
+      changedFile.path = originalPath;
+      changedFile.changedLines = originalChangedLines;
+    }
+  }
+);
+
 it('keeps a confirmed correction when an earlier report from the same reviewer is rejected', async () => {
   const { orchestrator } = await fixture({ reviewMode: 'fast' });
   const submitted: Array<Pick<ValidatedIssue, 'category' | 'severity' | 'confidence'>> = [];

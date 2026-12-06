@@ -55,6 +55,8 @@ type Candidate = {
   issue: ValidatedIssue;
   file: string;
   severityRank: number;
+  /** The published line_start maps to a changed line in this review, when known. */
+  diffAnchored?: boolean;
   narrativeKey: string;
   evidenceKey: string;
   exactKey: string;
@@ -69,7 +71,10 @@ interface DeduplicationResult {
   usage?: RuntimeUsage;
 }
 
-function candidateFor(issue: ValidatedIssue): Candidate | undefined {
+function candidateFor(
+  issue: ValidatedIssue,
+  changedLinesByFile?: ReadonlyMap<string, ReadonlySet<number>>
+): Candidate | undefined {
   // Model output may violate the TypeScript types. Keep those findings out of both merge passes.
   const parsed = candidateSchema.safeParse(issue);
   if (!parsed.success) return undefined;
@@ -105,6 +110,9 @@ function candidateFor(issue: ValidatedIssue): Candidate | undefined {
     issue,
     file,
     severityRank: SEVERITIES.indexOf(data.severity),
+    ...(changedLinesByFile
+      ? { diffAnchored: changedLinesByFile.get(file)?.has(data.line_start) ?? false }
+      : {}),
     narrativeKey,
     evidenceKey,
     exactKey: JSON.stringify([narrativeKey, evidence, grounding]),
@@ -118,9 +126,15 @@ function compareText(a: string, b: string): number {
 function compareCandidates(a: Candidate, b: Candidate): number {
   const left = a.issue;
   const right = b.issue;
+  const sameProtectionTier = a.severityRank === b.severityRank && left.category === right.category;
+  const diffAnchorOrder =
+    sameProtectionTier && a.diffAnchored !== undefined && b.diffAnchored !== undefined
+      ? Number(b.diffAnchored) - Number(a.diffAnchored)
+      : 0;
   return (
     a.severityRank - b.severityRank ||
     Number(right.category === 'security') - Number(left.category === 'security') ||
+    diffAnchorOrder ||
     right.final_confidence - left.final_confidence ||
     right.confidence - left.confidence ||
     compareText(a.file, b.file) ||
@@ -302,9 +316,23 @@ function shortlist(candidates: Candidate[]): Pair[] {
       ) {
         continue;
       }
-      // Keep both if the only security report would be lost. Relabeling the stronger finding
-      // would assert a security severity that its validator did not establish.
+      // Keep both if merging would discard the only security classification or the
+      // higher-severity report when it is not anchored to a changed line.
       if (b.issue.category === 'security' && a.issue.category !== 'security') continue;
+      if (
+        a.diffAnchored !== undefined &&
+        b.diffAnchored !== undefined &&
+        a.diffAnchored !== b.diffAnchored
+      ) {
+        const offDiff = a.diffAnchored ? b : a;
+        const onDiff = a.diffAnchored ? a : b;
+        if (
+          offDiff.severityRank < onDiff.severityRank ||
+          (offDiff.issue.category === 'security' && onDiff.issue.category !== 'security')
+        ) {
+          continue;
+        }
+      }
 
       const sameFile = a.file === b.file;
       const overlaps =
@@ -455,7 +483,11 @@ function parseConfirmedPairs(text: unknown, pairs: Pair[]): Pair[] | undefined {
 /** Merge reportable findings after validation and diff filtering without weakening their severity. */
 export async function deduplicateReportIssues(
   rankedIssues: ValidatedIssue[],
-  options: { runtime?: ReportRuntime; signal?: AbortSignal } = {}
+  options: {
+    runtime?: ReportRuntime;
+    signal?: AbortSignal;
+    changedLinesByFile?: ReadonlyMap<string, ReadonlySet<number>>;
+  } = {}
 ): Promise<DeduplicationResult> {
   const duplicates = new Map<string, string>();
   const seenIds = new Set<string>();
@@ -468,7 +500,7 @@ export async function deduplicateReportIssues(
 
   const exact = new Map<string, Candidate>();
   const ranked = rankedIssues
-    .map(candidateFor)
+    .map((issue) => candidateFor(issue, options.changedLinesByFile))
     .filter(
       (candidate): candidate is Candidate => !!candidate && !ambiguousIds.has(candidate.issue.id)
     )

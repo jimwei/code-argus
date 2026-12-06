@@ -37,7 +37,7 @@ import {
   type ManagedWorktreeInfo,
 } from '../git/diff.js';
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { posix, resolve } from 'node:path';
 import { gitExec } from '../git/git-exec.js';
 import {
   detectRefType,
@@ -872,7 +872,7 @@ export class StreamingReviewOrchestrator {
         checklist: aggregatedChecklist,
         deduplicated,
         usage,
-      } = await this.aggregateForReport(validatedIssues, checklists);
+      } = await this.aggregateForReport(validatedIssues, checklists, diffFiles);
       inputTokensUsed += usage.inputTokens;
       cachedInputTokensUsed += usage.cachedInputTokens ?? 0;
       outputTokensUsed += usage.outputTokens;
@@ -1561,7 +1561,7 @@ export class StreamingReviewOrchestrator {
         checklist: aggregatedChecklist,
         deduplicated,
         usage,
-      } = await this.aggregateForReport(validatedIssues, checklists);
+      } = await this.aggregateForReport(validatedIssues, checklists, diffFiles);
       inputTokensUsed += usage.inputTokens;
       cachedInputTokensUsed += usage.cachedInputTokens ?? 0;
       outputTokensUsed += usage.outputTokens;
@@ -2098,10 +2098,21 @@ export class StreamingReviewOrchestrator {
     };
   }
 
-  private async aggregateForReport(issues: ValidatedIssue[], checklists: ChecklistItem[]) {
+  private async aggregateForReport(
+    issues: ValidatedIssue[],
+    checklists: ChecklistItem[],
+    diffFiles: DiffFile[]
+  ) {
     const aggregated = aggregate(issues, checklists);
+    const changedLinesByFile = new Map<string, ReadonlySet<number>>();
+    for (const file of diffFiles) {
+      if (file.changedLines?.length) {
+        changedLinesByFile.set(posix.normalize(file.path), new Set(file.changedLines));
+      }
+    }
     const dedup = await deduplicateReportIssues(aggregated.issues, {
       signal: this.options.abortController?.signal,
+      changedLinesByFile,
     });
     const { duplicates } = dedup;
     const deduplicated = aggregated.issues.length - dedup.issues.length;
@@ -3310,7 +3321,7 @@ Write all text (title, description, suggestion) in ${langLabel}.`,
       checklist: aggregatedChecklist,
       deduplicated,
       usage,
-    } = await this.aggregateForReport(validatedIssues, allChecklists);
+    } = await this.aggregateForReport(validatedIssues, allChecklists, diffFiles);
     totalInputTokens += usage.inputTokens;
     totalCachedInputTokens += usage.cachedInputTokens ?? 0;
     totalOutputTokens += usage.outputTokens;
