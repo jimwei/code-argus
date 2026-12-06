@@ -55,8 +55,8 @@ type Candidate = {
   issue: ValidatedIssue;
   file: string;
   severityRank: number;
-  /** The published line_start maps to a changed line in this review, when known. */
-  diffAnchored?: boolean;
+  /** The published line_start maps to a known changed line in this review. */
+  diffAnchored: boolean;
   narrativeKey: string;
   evidenceKey: string;
   exactKey: string;
@@ -110,9 +110,7 @@ function candidateFor(
     issue,
     file,
     severityRank: SEVERITIES.indexOf(data.severity),
-    ...(changedLinesByFile
-      ? { diffAnchored: changedLinesByFile.get(file)?.has(data.line_start) ?? false }
-      : {}),
+    diffAnchored: changedLinesByFile?.get(file)?.has(data.line_start) ?? false,
     narrativeKey,
     evidenceKey,
     exactKey: JSON.stringify([narrativeKey, evidence, grounding]),
@@ -126,15 +124,11 @@ function compareText(a: string, b: string): number {
 function compareCandidates(a: Candidate, b: Candidate): number {
   const left = a.issue;
   const right = b.issue;
-  const sameProtectionTier = a.severityRank === b.severityRank && left.category === right.category;
-  const diffAnchorOrder =
-    sameProtectionTier && a.diffAnchored !== undefined && b.diffAnchored !== undefined
-      ? Number(b.diffAnchored) - Number(a.diffAnchored)
-      : 0;
+  // Use the same ranking keys for every pair so unrelated findings cannot change the winner.
   return (
     a.severityRank - b.severityRank ||
     Number(right.category === 'security') - Number(left.category === 'security') ||
-    diffAnchorOrder ||
+    Number(b.diffAnchored) - Number(a.diffAnchored) ||
     right.final_confidence - left.final_confidence ||
     right.confidence - left.confidence ||
     compareText(a.file, b.file) ||
@@ -144,6 +138,16 @@ function compareCandidates(a: Candidate, b: Candidate): number {
     compareText(left.source_agent, right.source_agent) ||
     compareText(left.title, right.title) ||
     compareText(left.id, right.id)
+  );
+}
+
+function canMerge(keep: Candidate, drop: Candidate): boolean {
+  // Never trade a higher severity, the only security classification, or the only
+  // changed-line anchor for a different reporting location.
+  return (
+    keep.severityRank <= drop.severityRank &&
+    (drop.issue.category !== 'security' || keep.issue.category === 'security') &&
+    (!drop.diffAnchored || keep.diffAnchored)
   );
 }
 
@@ -316,23 +320,7 @@ function shortlist(candidates: Candidate[]): Pair[] {
       ) {
         continue;
       }
-      // Keep both if merging would discard the only security classification or the
-      // higher-severity report when it is not anchored to a changed line.
-      if (b.issue.category === 'security' && a.issue.category !== 'security') continue;
-      if (
-        a.diffAnchored !== undefined &&
-        b.diffAnchored !== undefined &&
-        a.diffAnchored !== b.diffAnchored
-      ) {
-        const offDiff = a.diffAnchored ? b : a;
-        const onDiff = a.diffAnchored ? a : b;
-        if (
-          offDiff.severityRank < onDiff.severityRank ||
-          (offDiff.issue.category === 'security' && onDiff.issue.category !== 'security')
-        ) {
-          continue;
-        }
-      }
+      if (!canMerge(a, b)) continue;
 
       const sameFile = a.file === b.file;
       const overlaps =
@@ -547,9 +535,11 @@ export async function deduplicateReportIssues(
     // finding already removed by another pair, even if the model marks that second pair duplicate.
     confirmed.sort((a, b) => a.keep - b.keep || a.drop - b.drop);
     for (const { keep, drop } of confirmed) {
-      const a = candidates[keep]!.issue;
-      const b = candidates[drop]!.issue;
-      if (!duplicates.has(a.id) && !duplicates.has(b.id)) duplicates.set(b.id, a.id);
+      const a = candidates[keep]!;
+      const b = candidates[drop]!;
+      if (canMerge(a, b) && !duplicates.has(a.issue.id) && !duplicates.has(b.issue.id)) {
+        duplicates.set(b.issue.id, a.issue.id);
+      }
     }
     // Redirect exact duplicates if their representative was subsequently merged by the semantic pass.
     for (const [id, keep] of duplicates) duplicates.set(id, duplicates.get(keep) ?? keep);

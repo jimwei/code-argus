@@ -78,6 +78,76 @@ describe('deduplicateReportIssues', () => {
     expect(runtime.generateText).not.toHaveBeenCalled();
   });
 
+  describe('changed-line anchors', () => {
+    const anchored = finding('anchored', {
+      file: 'src/forms/input.ts',
+      title: 'Saved input events stop dispatching',
+      description: 'Removing registerHandler prevents saved input events from dispatching.',
+      final_confidence: 0.9,
+    });
+    const offDiff = finding('off-diff', {
+      file: 'src/forms/caller.ts',
+      title: 'Existing input events stop dispatching',
+      description: 'Without registerHandler the caller cannot dispatch saved input events.',
+      source_agent: supplemental,
+      final_confidence: 0.99,
+    });
+    const unrelated = finding('unrelated', {
+      file: 'src/other/cleanup.ts',
+      category: 'performance',
+      title: 'Socket pool never releases closed connections',
+      description: 'Socket connections remain allocated after teardown.',
+      final_confidence: 0.95,
+    });
+    const changedLinesByFile = new Map([[anchored.file, new Set([anchored.line_start])]]);
+
+    it.each([
+      [anchored, offDiff, unrelated],
+      [anchored, unrelated, offDiff],
+      [offDiff, anchored, unrelated],
+      [offDiff, unrelated, anchored],
+      [unrelated, anchored, offDiff],
+      [unrelated, offDiff, anchored],
+    ])('keeps the same anchor regardless of input order (%#)', async (...issues) => {
+      const runtime = runtimeWithPairs([1]);
+      const result = await deduplicateReportIssues(issues, { runtime, changedLinesByFile });
+
+      expect(getCandidates(runtime).pairs).toEqual([[1, anchored.title, offDiff.title]]);
+      expect(result.issues).toEqual(issues.filter((issue) => issue !== offDiff));
+      expect(result.duplicates).toEqual(new Map([[offDiff.id, anchored.id]]));
+    });
+
+    it('preserves a changed-line anchor across equal-severity non-security categories', async () => {
+      const peer = { ...offDiff, category: 'performance' as const };
+      const runtime = runtimeWithPairs([1]);
+      const result = await deduplicateReportIssues([peer, anchored], {
+        runtime,
+        changedLinesByFile,
+      });
+
+      expect(getCandidates(runtime).pairs).toEqual([[1, anchored.title, peer.title]]);
+      expect(result.issues).toEqual([anchored]);
+      expect(result.duplicates).toEqual(new Map([[peer.id, anchored.id]]));
+    });
+
+    it.each([
+      { severity: 'critical', category: 'logic' },
+      { severity: 'error', category: 'security' },
+      { severity: 'warning', category: 'security' },
+    ] as const)(
+      'preserves both the $severity/$category finding and the changed-line anchor',
+      async (overrides) => {
+        const peer = { ...offDiff, ...overrides };
+        const issues = [peer, anchored];
+        const runtime = runtimeWithPairs([1]);
+        const result = await deduplicateReportIssues(issues, { runtime, changedLinesByFile });
+
+        expect(runtime.generateText).not.toHaveBeenCalled();
+        expect(result).toEqual({ issues, duplicates: new Map() });
+      }
+    );
+  });
+
   it('does not alias a literal backslash in a Git filename to a directory separator', async () => {
     const runtime = runtimeWithPairs([1]);
     const literal = finding('literal', {
