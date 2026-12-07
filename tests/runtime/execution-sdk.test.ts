@@ -3645,89 +3645,88 @@ describe('review completion budget', () => {
     } as any))
       events.push(event);
     expect(read).toHaveBeenCalledTimes(1);
-    // 预算提示走 input 末尾，instructions 全程不变（否则上游前缀缓存会整体失效）
-    expect(create.mock.calls[0]![0].instructions).toBe(create.mock.calls[1]![0].instructions);
-    expect(create.mock.calls[0]![0].instructions).not.toContain('requests remaining');
-    expect(create.mock.calls[1]![0].instructions).toContain('report_incomplete');
-    // 工具定义不在中途裁剪
-    expect(create.mock.calls[0]![0].tools.map((t: any) => t.name)).toEqual([
-      'Read',
-      'report_issue',
+    const [first, closing, followUp] = create.mock.calls.map(([request]) => request);
+    expect(requestInputText(first.input)).toBe('Review');
+    expect(first.instructions).toContain('Reserve the last 2 requests');
+    expect(first.instructions).toContain('report_incomplete');
+    expect(closing.instructions).toBe(first.instructions);
+    expect(followUp.instructions).toBe(first.instructions);
+    expect(closing.tools).toEqual(first.tools);
+    expect(followUp.tools).toEqual(first.tools);
+    expect(closing.previous_response_id).toBe('r1');
+    expect(closing.input[0]).toMatchObject({ type: 'function_call_output', call_id: 'c1' });
+    expect(requestInputText(closing.input)).toContain('The closing phase has begun.');
+    expect(followUp.previous_response_id).toBe('r2');
+    expect(followUp.input).toEqual([
+      expect.objectContaining({
+        type: 'function_call_output',
+        call_id: 'c2',
+        output: expect.stringContaining('Context tools are unavailable'),
+      }),
     ]);
-    expect(create.mock.calls[1]![0].tools.map((t: any) => t.name)).toEqual([
-      'Read',
-      'report_issue',
-    ]);
-    expect(JSON.stringify(create.mock.calls[2]![0].input)).toContain('closing phase');
     expect(events.filter((e) => e.type === 'result').map((e) => e.status)).toEqual(['success']);
   });
 
-  it('keeps the prompt prefix byte-identical across turns so the provider cache can hit', async () => {
-    const read = vi.fn(async () => ({ content: [{ type: 'text' as const, text: 'evidence' }] }));
-    const create = vi
-      .fn()
-      .mockImplementationOnce(() =>
+  it.each([
+    { failedTurn: 2, phase: 'exploration' },
+    { failedTurn: 3, phase: 'the transition to closing' },
+  ])('preserves the replayed prefix after falling back during $phase', async ({ failedTurn }) => {
+    vi.useFakeTimers();
+    const execute = vi.fn(async () => ({ content: [{ type: 'text' as const, text: 'evidence' }] }));
+    const create = vi.fn();
+    for (const [index, name] of ['Read', 'Read', 'report_issue'].entries()) {
+      if (index + 1 === failedTurn) {
+        const message = `No tool call found for tool output with call_id c${index}.`;
+        create.mockRejectedValueOnce(
+          Object.assign(new Error(message), {
+            status: 400,
+            error: { type: 'invalid_request_error', message },
+          })
+        );
+      }
+      create.mockImplementationOnce(() =>
         createOpenAIResponseStream({
-          id: 'r1',
+          id: '',
           status: 'completed',
-          output: [{ type: 'function_call', name: 'Read', call_id: 'c1', arguments: '{}' }],
+          output: [{ type: 'function_call', name, call_id: `c${index + 1}`, arguments: '{}' }],
         })
-      )
-      .mockImplementationOnce(() =>
-        createOpenAIResponseStream({
-          id: 'r2',
-          status: 'completed',
-          output: [{ type: 'function_call', name: 'report_issue', call_id: 'c2', arguments: '{}' }],
-        })
-      )
-      .mockImplementationOnce(finalResponse);
+      );
+    }
+    create.mockImplementationOnce(finalResponse);
     const runtime = new OpenAIResponsesSdkRuntime(config, { responses: { create } } as any);
-    for await (const _event of runtime.execute({
+    const execution = runtime.execute({
       prompt: 'Review',
       cwd: '.',
       maxTurns: 4,
       completionBudget: { reserveTurns: 2, toolNames: ['report_issue', 'report_incomplete'] },
       tools: [
-        { name: 'Read', description: 'read', inputSchema: {}, execute: read },
-        { name: 'report_issue', description: 'report', inputSchema: {}, execute: read },
+        { name: 'Read', description: 'read', inputSchema: {}, execute },
+        { name: 'report_issue', description: 'report', inputSchema: {}, execute },
       ],
-    } as any)) {
-      // drain
-    }
+    });
+    const events = await finishRetries(Array.fromAsync(execution));
 
-    const requests = create.mock.calls.map((call: any[]) => call[0]);
-    expect(requests).toHaveLength(3);
-
-    // 1) instructions 每一轮完全一致，且不再携带逐轮递减的计数
-    expect(new Set(requests.map((request) => request.instructions)).size).toBe(1);
-    for (const request of requests) {
-      expect(request.instructions).not.toContain('requests remaining');
-    }
-
-    // 2) tools 定义每一轮完全一致（收尾轮也不能裁剪，否则前缀缓存同样失效）
-    const toolSignature = requests.map((request) =>
-      JSON.stringify(request.tools.map((tool: any) => tool.name))
+    expect(events.at(-1)).toMatchObject({ type: 'result', status: 'success' });
+    expect(execute).toHaveBeenCalledTimes(3);
+    expect(create).toHaveBeenCalledTimes(5);
+    const requests = create.mock.calls.map(([request]) => request);
+    const [closing, followUp] = requests.slice(-2);
+    expect(closing.input.at(-1)).toMatchObject({
+      type: 'message',
+      role: 'user',
+      content: [
+        { type: 'input_text', text: expect.stringContaining('The closing phase has begun.') },
+      ],
+    });
+    expect(requestInputText(followUp.input).match(/The closing phase has begun\./g)).toHaveLength(
+      1
     );
-    expect(new Set(toolSignature).size).toBe(1);
-
-    // 3) 逐轮变化的内容只出现在 input 末尾，且原始 prompt 仍是前缀
-    const firstInput = requestInputText(requests[0].input);
-    expect(firstInput.startsWith('Review')).toBe(true);
-    expect(firstInput.trimEnd().endsWith('Stay within your specialist scope.')).toBe(true);
-    expect(firstInput).toContain('4 requests remaining');
-
-    const secondInput = requests[1].input as Array<Record<string, any>>;
-    expect(Array.isArray(secondInput)).toBe(true);
-    const secondLast = secondInput[secondInput.length - 1];
-    expect(secondLast.type).toBe('message');
-    expect(secondLast.role).toBe('user');
-    expect(JSON.stringify(secondLast.content)).toContain('3 requests remaining');
-    expect(secondInput[0]!.type).toBe('function_call_output');
-
-    // 4) 收尾轮的提示同样落在 input 末尾
-    const closingInput = requests[2].input as Array<Record<string, any>>;
-    const closingLast = closingInput[closingInput.length - 1];
-    expect(JSON.stringify(closingLast)).toContain('closing phase');
+    const replayed = requests.slice(failedTurn);
+    for (const [index, request] of replayed.entries()) {
+      const previousInput = index === 0 ? requests[0].input : replayed[index - 1].input;
+      expect(request.input.slice(0, previousInput.length)).toEqual(previousInput);
+      expect(request.previous_response_id).toBeUndefined();
+    }
   });
 });
 

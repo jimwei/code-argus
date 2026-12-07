@@ -374,10 +374,10 @@ function normalizeToolArguments<T>(value: T): T {
   return value;
 }
 
-/**
- * 前缀缓存：instructions 与 tools 在整个会话里保持字节一致，
- * 逐轮变化的预算提示只追加到 transcript 末尾。
- */
+const COMPLETION_BUDGET_CLOSING_NOTE =
+  'The closing phase has begun. Stop context exploration. Report concrete findings already supported by evidence, then finish with a brief summary. Zero issues is valid when review is complete. If evidence is insufficient to complete the review, call report_incomplete with the missing evidence; do not claim a clean review.';
+
+/** 前缀缓存：instructions 与 tools 在整个会话里保持字节一致。 */
 export function buildStableBudgetInstructions(totalTurns: number, reserveTurns: number): string {
   return [
     DEFAULT_RUNTIME_INSTRUCTIONS,
@@ -386,18 +386,6 @@ export function buildStableBudgetInstructions(totalTurns: number, reserveTurns: 
     `Reserve the last ${reserveTurns} turns for reporting: stop exploring context once that phase starts.`,
     'Call report_issue as soon as an issue is supported by evidence; call report_incomplete when the evidence is not sufficient.',
   ].join('\n');
-}
-
-export function buildTurnBudgetNote(
-  remainingTurns: number,
-  reserveTurns: number,
-  closing: boolean
-): string {
-  const suffix = closing
-    ? 'The closing phase has begun. Stop context exploration. Report concrete findings already supported by evidence, then finish with a brief summary. Zero issues is valid when review is complete. If evidence is insufficient to complete the review, call report_incomplete with the missing evidence; do not claim a clean review.'
-    : `Reserve the last ${reserveTurns} requests for reporting and completion. Stay within your specialist scope.`;
-
-  return `Review budget: ${remainingTurns} requests remaining (including this request). ${suffix}`;
 }
 
 function isAsyncIterablePrompt(
@@ -727,6 +715,7 @@ export class OpenAIResponsesRuntime implements AgentRuntime {
           : adjustInstructions;
         let messages: Message[] = [];
         let remainingTurns = totalTurns;
+        let closingNoteAdded = false;
         let warnedTranscriptBudgetMiss = false;
         const systemPromptText = stableInstructions ?? DEFAULT_RUNTIME_INSTRUCTIONS;
         const fixedTranscriptTokens =
@@ -758,9 +747,15 @@ export class OpenAIResponsesRuntime implements AgentRuntime {
             const closing = Boolean(
               completionBudget && remainingTurns <= completionBudget.reserveTurns
             );
-            const turnBudgetNote = completionBudget
-              ? buildTurnBudgetNote(remainingTurns, completionBudget.reserveTurns, closing)
-              : undefined;
+            if (closing && !closingNoteAdded) {
+              // 把收尾提示留在历史中，后续请求可在同一个 input 前缀上追加。
+              messages.push({
+                role: 'user',
+                content: COMPLETION_BUDGET_CLOSING_NOTE,
+                timestamp: Date.now(),
+              });
+              closingNoteAdded = true;
+            }
             remainingTurns--;
 
             // 长会话控制：超预算时先折叠最旧的工具输出，再发本轮请求。
@@ -784,15 +779,10 @@ export class OpenAIResponsesRuntime implements AgentRuntime {
               }
             }
 
-            // 逐轮变化的预算提示只挂在本次请求的末尾，不改动已缓存的 transcript 前缀。
-            // 这里传 transcript 的快照：请求发出后循环会继续往 messages 里追加
-            // assistant/toolResult，如果直接共享数组，调用方拿到的 context 会被后续轮次改写。
+            // 请求发出后还会往 transcript 追加消息，因此每次传入快照。
             const context: Context = {
-              // 旧实现每个请求都带默认 instructions（有会话预算时再追加预算段落）。
               systemPrompt: systemPromptText,
-              messages: turnBudgetNote
-                ? [...messages, { role: 'user', content: turnBudgetNote, timestamp: Date.now() }]
-                : [...messages],
+              messages: [...messages],
               ...(piTools ? { tools: piTools } : {}),
             };
 

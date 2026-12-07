@@ -105,11 +105,6 @@ type MutableJsonObject = Record<string, any>;
 const DEFAULT_OPENAI_RESPONSES_INSTRUCTIONS =
   'Follow the user instructions and tool definitions exactly.';
 
-/**
- * 收尾阶段的提示语。它必须出现在 input 的末尾而不是 instructions 里：
- * 上游（OpenAI / DeepSeek / 网关）按「前缀完全一致」判定 prompt cache 命中，
- * instructions 排在 payload 最前面，任何一轮改动都会让整段上下文重新计费。
- */
 const COMPLETION_BUDGET_CLOSING_NOTE =
   'The closing phase has begun. Stop context exploration. Report concrete findings already supported by evidence, then finish with a brief summary. Zero issues is valid when review is complete. If evidence is insufficient to complete the review, call report_incomplete with the missing evidence; do not claim a clean review.';
 
@@ -301,31 +296,6 @@ function buildStableBudgetInstructions(totalTurns: number, reserveTurns: number)
     'Stay within your specialist scope. ' +
     'If evidence is insufficient to complete the review, call report_incomplete instead of claiming a clean review.'
   );
-}
-
-/**
- * 每轮变化的预算提示。只允许追加在 input 末尾：
- * 前缀不变 → 已缓存上下文继续命中，只有新增的尾部需要重新计费。
- */
-function buildTurnBudgetNote(
-  remainingTurns: number,
-  reserveTurns: number,
-  closing: boolean
-): string {
-  return (
-    `Review budget: ${remainingTurns} requests remaining (including this request). ` +
-    (closing
-      ? COMPLETION_BUDGET_CLOSING_NOTE
-      : `Reserve the last ${reserveTurns} requests for reporting and completion. Stay within your specialist scope.`)
-  );
-}
-
-function appendTurnNote(input: OpenAIResponseInput, note: string): OpenAIResponseInput {
-  if (typeof input === 'string') {
-    return `${input}\n\n${note}`;
-  }
-
-  return [...input, createUserMessageInput(note)];
 }
 
 function isFunctionCallOutputItem(item: unknown): item is OpenAIFunctionCallOutputItem {
@@ -1148,8 +1118,7 @@ export class OpenAIResponsesSdkRuntime implements AgentRuntime {
 
     const totalTurns = Math.max(options.maxTurns, 1);
     const completionBudget = options.completionBudget;
-    // 前缀缓存：instructions 与 tools 在整个会话里保持字节一致，
-    // 逐轮变化的预算提示只追加到 input 末尾。
+    // 前缀缓存：instructions 与 tools 在整个会话里保持字节一致。
     const stableInstructions = completionBudget
       ? buildStableBudgetInstructions(totalTurns, completionBudget.reserveTurns)
       : undefined;
@@ -1162,6 +1131,7 @@ export class OpenAIResponsesSdkRuntime implements AgentRuntime {
         let previousResponseId: string | undefined;
         let continuationMode: OpenAIConversationContinuationMode = 'managed';
         let remainingTurns = totalTurns;
+        let closingNoteAdded = false;
 
         for await (const promptInput of iteratePromptInputs(options.prompt)) {
           if (closed) {
@@ -1181,22 +1151,37 @@ export class OpenAIResponsesSdkRuntime implements AgentRuntime {
             const closing = Boolean(
               completionBudget && remainingTurns <= completionBudget.reserveTurns
             );
-            const turnBudgetNote = completionBudget
-              ? buildTurnBudgetNote(remainingTurns, completionBudget.reserveTurns, closing)
-              : undefined;
+            const closingNote =
+              closing && !closingNoteAdded
+                ? createUserMessageInput(COMPLETION_BUDGET_CLOSING_NOTE)
+                : undefined;
+            if (closingNote) {
+              closingNoteAdded = true;
+              // 无状态重放沿用写入历史的提示，包括本轮从 managed 切换的重试。
+              conversationItems.push(closingNote);
+              if (continuationMode !== 'managed') {
+                input = buildStatelessConversationInput(continuationMode, conversationItems);
+              }
+            }
             remainingTurns--;
 
             let response: OpenAIResponse;
             let retries = 0;
             let inputMode: OpenAIUserPromptInputMode = 'message_list';
             while (true) {
-              const requestInput = turnBudgetNote ? appendTurnNote(input, turnBudgetNote) : input;
+              let requestInput =
+                typeof input === 'string' && inputMode === 'message_list'
+                  ? [createUserMessageInput(input)]
+                  : input;
+              if (continuationMode === 'managed' && closingNote) {
+                requestInput =
+                  typeof requestInput === 'string'
+                    ? `${requestInput}\n\n${COMPLETION_BUDGET_CLOSING_NOTE}`
+                    : [...requestInput, closingNote];
+              }
               const request = {
                 model: options.model || defaultModel,
-                input:
-                  typeof requestInput === 'string' && inputMode === 'message_list'
-                    ? [createUserMessageInput(requestInput)]
-                    : requestInput,
+                input: requestInput,
                 ...(continuationMode === 'managed' && previousResponseId
                   ? { previous_response_id: previousResponseId }
                   : {}),

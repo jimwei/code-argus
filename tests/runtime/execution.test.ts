@@ -1180,13 +1180,13 @@ describe('review completion budget (pi-ai)', () => {
     ).toEqual(['success']);
   });
 
-  it('keeps the prompt prefix byte-identical across turns so the provider cache can hit', async () => {
+  it('preserves the full transcript prefix through the transition to closing', async () => {
     const calls: PiStreamCall[] = [];
     const execute = vi.fn(async () => ({ content: [{ type: 'text' as const, text: 'ok' }] }));
     const streams = [
       createPiStream([doneEvent(toolCallMessage('read', 'call_1', { title: 'a' }))]),
       createPiStream([doneEvent(toolCallMessage('read', 'call_2', { title: 'b' }))]),
-      createPiStream([doneEvent(toolCallMessage('read', 'call_3', { title: 'c' }))]),
+      createPiStream([doneEvent(toolCallMessage('report_issue', 'call_3', { title: 'c' }))]),
       createPiStream([
         doneEvent(createAssistantMessage({ content: [{ type: 'text', text: 'done' }] })),
       ]),
@@ -1204,51 +1204,34 @@ describe('review completion budget (pi-ai)', () => {
         prompt: 'Review',
         cwd: '.',
         maxTurns: 4,
-        tools: [createTool('read', execute)],
-        completionBudget: { reserveTurns: 1, toolNames: ['report_issue'] },
+        tools: [createTool('read', execute), createTool('report_issue', execute)],
+        completionBudget: { reserveTurns: 2, toolNames: ['report_issue'] },
       })
     );
 
-    // 1) instructions 每一轮完全一致
-    const instructions = calls.map((call) => call.context.systemPrompt);
-    expect(new Set(instructions).size).toBe(1);
-    expect(instructions[0]).toContain('Reserve the last 1 turns for reporting');
-    expect(instructions[0]).toContain('Follow the user instructions and tool definitions exactly');
-
-    // 2) tools 定义每一轮完全一致
-    const toolSignatures = calls.map((call) =>
-      JSON.stringify(call.context.tools?.map((tool) => tool.name))
-    );
-    expect(new Set(toolSignatures).size).toBe(1);
-
-    // 3) 原始 prompt 仍是前缀，逐轮变化的预算提示只出现在末尾
-    const firstMessages = calls[0]!.context.messages;
-    expect(firstMessages[0]).toMatchObject({ role: 'user', content: 'Review' });
-    expect(String((firstMessages.at(-1) as { content?: string }).content)).toContain(
-      '4 requests remaining'
-    );
-
-    const secondMessages = calls[1]!.context.messages;
-    expect(secondMessages[0]).toMatchObject({ role: 'user', content: 'Review' });
-    expect(String((secondMessages.at(-1) as { content?: string }).content)).toContain(
-      '3 requests remaining'
-    );
-    // 预算提示只作为请求末尾的临时消息：transcript 本身仍是
-    // user → assistant(toolCall) → toolResult，原始 prompt 依旧是第一个元素。
-    expect(secondMessages.slice(0, 3).map((message) => message.role)).toEqual([
+    expect(calls).toHaveLength(4);
+    const [first, second, closing, followUp] = calls.map((call) => call.context);
+    expect(first!.systemPrompt).toContain('Reserve the last 2 turns for reporting');
+    expect(first!.messages).toEqual([expect.objectContaining({ role: 'user', content: 'Review' })]);
+    expect(second!.messages.map((message) => message.role)).toEqual([
       'user',
       'assistant',
       'toolResult',
     ]);
-    expect((secondMessages[1] as { content: Array<{ type: string }> }).content[0]!.type).toBe(
-      'toolCall'
-    );
-
-    // maxTurns=4 且 reserveTurns=1：第 4 轮才进入收尾阶段
-    const closingMessages = calls[3]!.context.messages;
-    expect(String((closingMessages.at(-1) as { content?: string }).content)).toContain(
-      'closing phase'
-    );
+    expect(closing!.messages.at(-1)).toMatchObject({
+      role: 'user',
+      content: expect.stringContaining('The closing phase has begun.'),
+    });
+    expect(followUp!.messages.filter((message) => message.role === 'user')).toEqual([
+      first!.messages[0],
+      closing!.messages.at(-1),
+    ]);
+    for (const [index, { context }] of calls.slice(1).entries()) {
+      const previous = calls[index]!.context;
+      expect(context.systemPrompt).toBe(previous.systemPrompt);
+      expect(context.tools).toEqual(previous.tools);
+      expect(context.messages.slice(0, previous.messages.length)).toEqual(previous.messages);
+    }
   });
 });
 
