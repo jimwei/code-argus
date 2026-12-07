@@ -59,13 +59,12 @@ describe('fast review diff scope regression', () => {
 @@ -20 +20 @@
 -dispatch_submit: true
 +dispatch_submit: false`);
-    const inScope = [yaml, `./${yaml}`, 'conf/./worker.yaml', 'alias/../conf/worker.yaml'].map(
-      (file) => ({
-        ...confirmedIssue(20),
-        file,
-      })
-    );
+    const inScope = [yaml, `./${yaml}`, 'conf/./worker.yaml'].map((file) => ({
+      ...confirmedIssue(20),
+      file,
+    }));
     const outOfScope = [
+      { ...confirmedIssue(20), file: 'alias/../conf/worker.yaml' },
       { ...confirmedIssue(21), file: yaml },
       { ...confirmedIssue(20), file: 'conf/loader.ts' },
     ];

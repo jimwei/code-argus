@@ -4,7 +4,6 @@
  * Generates review reports in various formats (JSON, Markdown).
  */
 
-import { posix } from 'node:path';
 import {
   normalizeIssueCategory,
   type ReviewReport,
@@ -22,6 +21,7 @@ import {
   type ReviewMetadata,
 } from './types.js';
 import { groupBySeverity, normalizeSeverity } from './aggregator.js';
+import { normalizeRepositoryPath } from './repository-path.js';
 
 /**
  * Chinese translations for report elements
@@ -836,16 +836,8 @@ export function formatAsPRComments(report: ReviewReport): string {
     bodyLines.push(`---`);
     bodyLines.push(`*Issue ID: ${issue.id} | Agent: ${issue.source_agent}*`);
 
-    // Resolve simple relative aliases only for the inline comment destination,
-    // not for the finding's identity in the persisted report. Do not fold '..':
-    // without the checkout that could redirect an unresolved or symlinked path.
-    const file =
-      typeof issue.file === 'string' &&
-      issue.file.length > 0 &&
-      !posix.isAbsolute(issue.file) &&
-      !issue.file.split('/').includes('..')
-        ? posix.normalize(issue.file)
-        : issue.file;
+    // Normalize the inline destination without changing the finding's identity.
+    const file = typeof issue.file === 'string' ? normalizeRepositoryPath(issue.file) : issue.file;
     return {
       id: issue.id,
       file,

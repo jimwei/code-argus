@@ -237,13 +237,38 @@ index 1234567..89abcde 100644
     ]);
   });
 
-  it.each(['/checkout/./worker.yaml', '../conf/worker.yaml', String.raw`conf/foo\bar.yaml`])(
-    'does not reinterpret the inline comment path %s',
-    (file) => {
-      const report = { issues: [finding('path', { file })], risk_level: 'medium' } as ReviewReport;
-      expect(JSON.parse(formatAsPRComments(report)).comments[0].file).toBe(file);
-    }
-  );
+  it('does not trade a real changed-line path for an unverified parent traversal', async () => {
+    const canonical = finding('changed', { file: 'conf/worker.yaml', final_confidence: 0.9 });
+    const unresolved = {
+      ...canonical,
+      id: 'unresolved',
+      file: 'unknown/../conf/worker.yaml',
+      source_agent: supplemental,
+      final_confidence: 0.99,
+    };
+    const runtime = runtimeWithPairs([1]);
+    const result = await deduplicateReportIssues([unresolved, canonical], {
+      changedLinesByFile: new Map([[canonical.file, new Set([canonical.line_start])]]),
+      runtime,
+    });
+
+    expect(result.issues).toContain(canonical);
+    expect(result.duplicates.has(canonical.id)).toBe(false);
+    const report = { issues: result.issues, risk_level: 'medium' } as ReviewReport;
+    expect(JSON.parse(formatAsPRComments(report)).comments).toContainEqual(
+      expect.objectContaining({ id: canonical.id, file: canonical.file })
+    );
+  });
+
+  it.each([
+    '/checkout/./worker.yaml',
+    '../conf/worker.yaml',
+    'unknown/../conf/worker.yaml',
+    String.raw`conf/foo\bar.yaml`,
+  ])('does not reinterpret the inline comment path %s', (file) => {
+    const report = { issues: [finding('path', { file })], risk_level: 'medium' } as ReviewReport;
+    expect(JSON.parse(formatAsPRComments(report)).comments[0].file).toBe(file);
+  });
 
   it('does not alias a literal backslash in a Git filename to a directory separator', async () => {
     const runtime = runtimeWithPairs([1]);

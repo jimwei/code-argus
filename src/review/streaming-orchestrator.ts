@@ -37,7 +37,8 @@ import {
   type ManagedWorktreeInfo,
 } from '../git/diff.js';
 import { readFileSync } from 'node:fs';
-import { posix, resolve } from 'node:path';
+import { resolve } from 'node:path';
+import { normalizeRepositoryPath } from './repository-path.js';
 import { gitExec } from '../git/git-exec.js';
 import {
   detectRefType,
@@ -2107,7 +2108,7 @@ export class StreamingReviewOrchestrator {
     const changedLinesByFile = new Map<string, ReadonlySet<number>>();
     for (const file of diffFiles) {
       if (file.changedLines?.length) {
-        changedLinesByFile.set(posix.normalize(file.path), new Set(file.changedLines));
+        changedLinesByFile.set(normalizeRepositoryPath(file.path), new Set(file.changedLines));
       }
     }
     const dedup = await deduplicateReportIssues(aggregated.issues, {
@@ -2521,7 +2522,7 @@ export class StreamingReviewOrchestrator {
     const changedLinesByFile = new Map<string, Set<number>>();
     for (const file of diffFiles) {
       if (file.changedLines && file.changedLines.length > 0) {
-        changedLinesByFile.set(posix.normalize(file.path), new Set(file.changedLines));
+        changedLinesByFile.set(normalizeRepositoryPath(file.path), new Set(file.changedLines));
       }
     }
 
@@ -2533,7 +2534,7 @@ export class StreamingReviewOrchestrator {
     const filtered = validatedIssues.filter((issue) => {
       const changedLines =
         typeof issue?.file === 'string'
-          ? changedLinesByFile.get(posix.normalize(issue.file))
+          ? changedLinesByFile.get(normalizeRepositoryPath(issue.file))
           : undefined;
       if (!changedLines || changedLines.size === 0) {
         return false;

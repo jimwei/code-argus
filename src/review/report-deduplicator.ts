@@ -2,6 +2,7 @@ import { posix } from 'node:path';
 import { z } from 'zod';
 import { createRuntimeFromEnv } from '../runtime/factory.js';
 import type { AgentRuntime, RuntimeUsage } from '../runtime/types.js';
+import { normalizeRepositoryPath } from './repository-path.js';
 import { ISSUE_CATEGORIES, type ValidatedIssue } from './types.js';
 
 const MAX_NEIGHBORS_PER_BUCKET = 120;
@@ -79,8 +80,7 @@ function candidateFor(
   const parsed = candidateSchema.safeParse(issue);
   if (!parsed.success) return undefined;
   const data = parsed.data;
-  // Git's repository-relative paths use '/'; a backslash can be a literal filename byte.
-  const file = posix.normalize(data.file);
+  const file = normalizeRepositoryPath(data.file);
   if (file === '.' || file === '..' || data.line_start > data.line_end) return undefined;
   const narrativeKey = JSON.stringify([
     file,
