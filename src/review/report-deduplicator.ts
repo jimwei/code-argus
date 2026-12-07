@@ -499,25 +499,9 @@ export async function deduplicateReportIssues(
     if (match) duplicates.set(candidate.issue.id, match.issue.id);
     else exact.set(candidate.exactKey, candidate);
   }
-  const canonicalPathById = new Map(
-    ranked
-      .filter(
-        (candidate) =>
-          !posix.isAbsolute(candidate.file) &&
-          candidate.file !== '..' &&
-          !candidate.file.startsWith('../')
-      )
-      .map((candidate) => [candidate.issue.id, candidate.file])
-  );
-  const issues = rankedIssues
-    .filter((issue) => !duplicates.has(issue?.id))
-    .map((issue) => {
-      if (!issue || typeof issue.file !== 'string') return issue;
-      const canonicalFile = canonicalPathById.get(issue.id);
-      return canonicalFile && canonicalFile !== issue.file
-        ? { ...issue, file: canonicalFile }
-        : issue;
-    });
+  // The normalized path is for comparison only. Consumers use the original
+  // reported path to match findings across reviews and preserve their history.
+  const issues = rankedIssues.filter((issue) => !duplicates.has(issue?.id));
   if (options.signal?.aborted) return { issues, duplicates };
   const candidates = [...exact.values()];
   const { prompt, pairs } = buildRequest(candidates, shortlist(candidates));

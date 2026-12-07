@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { deduplicateReportIssues } from '../../src/review/report-deduplicator.js';
-import { determineRiskLevel, formatAsPRComments } from '../../src/review/report.js';
+import { determineRiskLevel, formatAsJson, formatAsPRComments } from '../../src/review/report.js';
 import type { ReviewReport, SymbolLookup, ValidatedIssue } from '../../src/review/types.js';
 import { OpenAIResponsesSdkRuntime } from '../../src/runtime/openai-responses-sdk.js';
 import { OpenAIResponsesRuntime } from '../../src/runtime/openai-responses.js';
@@ -192,7 +192,24 @@ index 1234567..89abcde 100644
     expect(result.duplicates).toEqual(new Map([[offDiff.id, anchored.id]]));
   });
 
-  it('publishes a canonical repository path when an exact alias wins the duplicate', async () => {
+  it.each(['./conf/worker.yaml', 'conf/./worker.yaml'])(
+    'preserves the report identity of a singleton at %s and only normalizes its comment',
+    async (file) => {
+      const issue = finding('singleton', { file });
+      const runtime = runtimeWithPairs([]);
+      const result = await deduplicateReportIssues([issue], { runtime });
+      const report = { issues: result.issues, risk_level: 'medium' } as ReviewReport;
+
+      expect(result.issues[0]).toBe(issue);
+      expect(result.duplicates.size).toBe(0);
+      expect(runtime.generateText).not.toHaveBeenCalled();
+      expect(JSON.parse(formatAsJson(report)).issues[0].file).toBe(file);
+      expect(JSON.parse(formatAsPRComments(report)).comments[0].file).toBe('conf/worker.yaml');
+      expect(issue.file).toBe(file);
+    }
+  );
+
+  it('keeps the exact winner’s report path and publishes a canonical comment path', async () => {
     const canonical = finding('canonical', {
       file: 'src/forms/input.ts',
       title: 'Value change is not dispatched',
@@ -206,13 +223,12 @@ index 1234567..89abcde 100644
       source_agent: supplemental,
       final_confidence: 0.99,
     };
-    const originalAliasPath = alias.file;
     const result = await deduplicateReportIssues([canonical, alias]);
 
     expect(result.duplicates).toEqual(new Map([['canonical', 'alias']]));
-    expect(result.issues).toHaveLength(1);
-    expect(result.issues[0]?.file).toBe('src/forms/input.ts');
-    expect(alias.file).toBe(originalAliasPath);
+    expect(result.issues).toEqual([alias]);
+    expect(result.issues[0]).toBe(alias);
+    expect(alias.file).toBe('src/forms/./input.ts');
     const comments = JSON.parse(
       formatAsPRComments({ issues: result.issues, risk_level: 'medium' } as ReviewReport)
     ).comments;
@@ -220,6 +236,14 @@ index 1234567..89abcde 100644
       'src/forms/input.ts',
     ]);
   });
+
+  it.each(['/checkout/./worker.yaml', '../conf/worker.yaml', String.raw`conf/foo\bar.yaml`])(
+    'does not reinterpret the inline comment path %s',
+    (file) => {
+      const report = { issues: [finding('path', { file })], risk_level: 'medium' } as ReviewReport;
+      expect(JSON.parse(formatAsPRComments(report)).comments[0].file).toBe(file);
+    }
+  );
 
   it('does not alias a literal backslash in a Git filename to a directory separator', async () => {
     const runtime = runtimeWithPairs([1]);
