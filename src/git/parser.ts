@@ -194,15 +194,16 @@ function parseFileDiff(chunk: string): DiffFile | null {
   // Extract content with intelligent pruning
   const content = extractContent(chunk, category);
 
-  // For source files, parse hunks and detect whitespace-only changes
+  // Derive new-side change anchors for every reviewable text file. Normal mode uses
+  // these for inline-comment placement; fast mode also uses them to filter findings.
   let hunks: DiffHunk[] | undefined;
   let whitespaceOnlyLines: number[] | undefined;
   let changedLines: number[] | undefined;
 
-  if (category === 'source' || category === 'config') {
+  if (category === 'source' || category === 'config' || category === 'data') {
     hunks = parseHunks(chunk);
     if (hunks.length > 0) {
-      whitespaceOnlyLines = detectWhitespaceOnlyChanges(hunks);
+      if (category !== 'data') whitespaceOnlyLines = detectWhitespaceOnlyChanges(hunks);
       changedLines = getChangedLineNumbers(hunks);
     }
   }

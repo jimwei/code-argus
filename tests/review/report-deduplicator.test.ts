@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import { deduplicateReportIssues } from '../../src/review/report-deduplicator.js';
-import { determineRiskLevel } from '../../src/review/report.js';
-import type { SymbolLookup, ValidatedIssue } from '../../src/review/types.js';
+import { determineRiskLevel, formatAsPRComments } from '../../src/review/report.js';
+import type { ReviewReport, SymbolLookup, ValidatedIssue } from '../../src/review/types.js';
 import { OpenAIResponsesSdkRuntime } from '../../src/runtime/openai-responses-sdk.js';
 import { OpenAIResponsesRuntime } from '../../src/runtime/openai-responses.js';
+import { parseDiff } from '../../src/git/parser.js';
 
 function finding(id: string, overrides: Partial<ValidatedIssue> = {}): ValidatedIssue {
   return {
@@ -117,18 +118,22 @@ describe('deduplicateReportIssues', () => {
       expect(result.duplicates).toEqual(new Map([[offDiff.id, anchored.id]]));
     });
 
-    it('preserves a changed-line anchor across equal-severity non-security categories', async () => {
-      const peer = { ...offDiff, category: 'performance' as const };
-      const runtime = runtimeWithPairs([1]);
-      const result = await deduplicateReportIssues([peer, anchored], {
-        runtime,
-        changedLinesByFile,
-      });
+    it.each([
+      [anchored, offDiff],
+      [offDiff, anchored],
+    ])(
+      'keeps cross-category pairs with different anchors separate regardless of order',
+      async (...issues) => {
+        const peer = { ...offDiff, category: 'performance' as const };
+        const ordered = issues.map((issue) => (issue.id === offDiff.id ? peer : issue));
+        const runtime = runtimeWithPairs([1]);
+        const result = await deduplicateReportIssues(ordered, { runtime, changedLinesByFile });
 
-      expect(getCandidates(runtime).pairs).toEqual([[1, anchored.title, peer.title]]);
-      expect(result.issues).toEqual([anchored]);
-      expect(result.duplicates).toEqual(new Map([[peer.id, anchored.id]]));
-    });
+        expect(result.issues).toEqual(ordered);
+        expect(result.duplicates).toEqual(new Map());
+        expect(runtime.generateText).not.toHaveBeenCalled();
+      }
+    );
 
     it.each([
       { severity: 'critical', category: 'logic' },
@@ -146,6 +151,74 @@ describe('deduplicateReportIssues', () => {
         expect(result).toEqual({ issues, duplicates: new Map() });
       }
     );
+  });
+
+  it('preserves a modified YAML anchor against a duplicate in a neighboring source file', async () => {
+    const [yaml] = parseDiff(`diff --git a/src/forms/settings.yaml b/src/forms/settings.yaml
+index 1234567..89abcde 100644
+--- a/src/forms/settings.yaml
++++ b/src/forms/settings.yaml
+@@ -20 +20 @@
+-dispatch_submit: true
++dispatch_submit: false`);
+    expect(yaml?.category).toBe('data');
+    expect(yaml?.changedLines).toEqual([20]);
+    const anchored = finding('yaml', {
+      file: yaml!.path,
+      line_start: 20,
+      line_end: 20,
+      category: 'logic',
+      title: 'Saved submit action is disabled',
+      description: 'Changing dispatch_submit disables saved submit behavior.',
+    });
+    const offDiff = finding('source', {
+      file: 'src/forms/settings-loader.ts',
+      line_start: 20,
+      line_end: 20,
+      category: 'logic',
+      severity: 'warning',
+      source_agent: supplemental,
+      title: 'Saved submit action no longer runs',
+      description: 'The setting loader no longer enables saved submit behavior.',
+    });
+    const runtime = runtimeWithPairs([1]);
+    const result = await deduplicateReportIssues([offDiff, anchored], {
+      runtime,
+      changedLinesByFile: new Map([[yaml!.path, new Set(yaml!.changedLines)]]),
+    });
+
+    expect(getCandidates(runtime).pairs).toEqual([[1, anchored.title, offDiff.title]]);
+    expect(result.issues).toEqual([anchored]);
+    expect(result.duplicates).toEqual(new Map([[offDiff.id, anchored.id]]));
+  });
+
+  it('publishes a canonical repository path when an exact alias wins the duplicate', async () => {
+    const canonical = finding('canonical', {
+      file: 'src/forms/input.ts',
+      title: 'Value change is not dispatched',
+      description: 'The handler never receives the changed input.',
+      final_confidence: 0.9,
+    });
+    const alias = {
+      ...canonical,
+      id: 'alias',
+      file: 'src/forms/./input.ts',
+      source_agent: supplemental,
+      final_confidence: 0.99,
+    };
+    const originalAliasPath = alias.file;
+    const result = await deduplicateReportIssues([canonical, alias]);
+
+    expect(result.duplicates).toEqual(new Map([['canonical', 'alias']]));
+    expect(result.issues).toHaveLength(1);
+    expect(result.issues[0]?.file).toBe('src/forms/input.ts');
+    expect(alias.file).toBe(originalAliasPath);
+    const comments = JSON.parse(
+      formatAsPRComments({ issues: result.issues, risk_level: 'medium' } as ReviewReport)
+    ).comments;
+    expect(comments.map((comment: { file: string }) => comment.file)).toEqual([
+      'src/forms/input.ts',
+    ]);
   });
 
   it('does not alias a literal backslash in a Git filename to a directory separator', async () => {
@@ -769,6 +842,20 @@ describe('deduplicateReportIssues', () => {
       duplicates: new Map(),
     });
     expect(runtime.generateText).not.toHaveBeenCalled();
+  });
+
+  it('retains a null malformed finding while merging valid neighbors', async () => {
+    const runtime = runtimeWithPairs([1]);
+    const strong = finding('strong', { severity: 'critical' });
+    const weak = finding('weak', { title: 'Potential duplicate' });
+    const malformed = null as unknown as ValidatedIssue;
+    const issues = [weak, malformed, strong];
+
+    expect(await deduplicateReportIssues(issues, { runtime })).toEqual({
+      issues: [malformed, strong],
+      duplicates: new Map([['weak', 'strong']]),
+      usage: { inputTokens: 12, cachedInputTokens: 5, outputTokens: 4 },
+    });
   });
 
   it('retains malformed findings even when valid neighbors are merged', async () => {

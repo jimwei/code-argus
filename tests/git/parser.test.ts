@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  parseDiff,
   parseHunks,
   detectWhitespaceOnlyChanges,
   getChangedLineNumbers,
@@ -53,6 +54,30 @@ function createHunk(
     lines: hunkLines,
   };
 }
+
+// ============================================================================
+// parseDiff and changed-line anchors
+// ============================================================================
+
+describe('parseDiff changed-line anchors', () => {
+  it('records changed lines for generic data files as well as source and config files', () => {
+    const diff = `diff --git a/src/forms/settings.yaml b/src/forms/settings.yaml
+index 1234567..89abcde 100644
+--- a/src/forms/settings.yaml
++++ b/src/forms/settings.yaml
+@@ -20 +20 @@
+-dispatch_submit: true
++dispatch_submit: false`;
+
+    const [file] = parseDiff(diff);
+
+    expect(file).toMatchObject({
+      path: 'src/forms/settings.yaml',
+      category: 'data',
+      changedLines: [20],
+    });
+  });
+});
 
 // ============================================================================
 // parseHunks tests

@@ -51,6 +51,33 @@ function confirmedIssue(line: number, endLine = line): ValidatedIssue {
 }
 
 describe('fast review diff scope regression', () => {
+  it('keeps equivalent paths for changed YAML lines and excludes off-diff findings', () => {
+    const yaml = 'conf/worker.yaml';
+    const { diffFiles } = preprocessDiff(`diff --git a/${yaml} b/${yaml}
+--- a/${yaml}
++++ b/${yaml}
+@@ -20 +20 @@
+-dispatch_submit: true
++dispatch_submit: false`);
+    const inScope = [yaml, `./${yaml}`, 'conf/./worker.yaml', 'alias/../conf/worker.yaml'].map(
+      (file) => ({
+        ...confirmedIssue(20),
+        file,
+      })
+    );
+    const outOfScope = [
+      { ...confirmedIssue(21), file: yaml },
+      { ...confirmedIssue(20), file: 'conf/loader.ts' },
+    ];
+    const orchestrator = Object.create(StreamingReviewOrchestrator.prototype) as DiffScopeInternals;
+    orchestrator.options = { verbose: false };
+    orchestrator.progress = { info: vi.fn() };
+
+    expect(orchestrator.filterIssuesByDiffScope([...inScope, ...outOfScope], diffFiles)).toEqual(
+      inScope
+    );
+  });
+
   it('keeps confirmed changed-line issues without treating section text as code', () => {
     const { diffFiles } = preprocessDiff(diff);
     const issues = [

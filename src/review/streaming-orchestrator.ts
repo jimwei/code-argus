@@ -2516,7 +2516,7 @@ export class StreamingReviewOrchestrator {
     const changedLinesByFile = new Map<string, Set<number>>();
     for (const file of diffFiles) {
       if (file.changedLines && file.changedLines.length > 0) {
-        changedLinesByFile.set(file.path, new Set(file.changedLines));
+        changedLinesByFile.set(posix.normalize(file.path), new Set(file.changedLines));
       }
     }
 
@@ -2526,7 +2526,7 @@ export class StreamingReviewOrchestrator {
 
     const originalCount = validatedIssues.length;
     const filtered = validatedIssues.filter((issue) => {
-      const changedLines = changedLinesByFile.get(issue.file);
+      const changedLines = changedLinesByFile.get(posix.normalize(issue.file));
       if (!changedLines || changedLines.size === 0) {
         return false;
       }

@@ -147,7 +147,8 @@ function canMerge(keep: Candidate, drop: Candidate): boolean {
   return (
     keep.severityRank <= drop.severityRank &&
     (drop.issue.category !== 'security' || keep.issue.category === 'security') &&
-    (!drop.diffAnchored || keep.diffAnchored)
+    (!drop.diffAnchored || keep.diffAnchored) &&
+    (keep.issue.category === drop.issue.category || keep.diffAnchored === drop.diffAnchored)
   );
 }
 
@@ -498,7 +499,25 @@ export async function deduplicateReportIssues(
     if (match) duplicates.set(candidate.issue.id, match.issue.id);
     else exact.set(candidate.exactKey, candidate);
   }
-  const issues = rankedIssues.filter((issue) => !duplicates.has(issue?.id));
+  const canonicalPathById = new Map(
+    ranked
+      .filter(
+        (candidate) =>
+          !posix.isAbsolute(candidate.file) &&
+          candidate.file !== '..' &&
+          !candidate.file.startsWith('../')
+      )
+      .map((candidate) => [candidate.issue.id, candidate.file])
+  );
+  const issues = rankedIssues
+    .filter((issue) => !duplicates.has(issue?.id))
+    .map((issue) => {
+      if (!issue || typeof issue.file !== 'string') return issue;
+      const canonicalFile = canonicalPathById.get(issue.id);
+      return canonicalFile && canonicalFile !== issue.file
+        ? { ...issue, file: canonicalFile }
+        : issue;
+    });
   if (options.signal?.aborted) return { issues, duplicates };
   const candidates = [...exact.values()];
   const { prompt, pairs } = buildRequest(candidates, shortlist(candidates));
