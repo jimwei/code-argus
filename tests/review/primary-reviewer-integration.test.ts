@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 
 import type { RuntimeExecuteOptions, RuntimeExecution } from '../../src/runtime/types.js';
 import type { LoadedCustomAgent } from '../../src/review/custom-agents/index.js';
+import type { DiffFile } from '../../src/git/parser.js';
 import type { ValidatedIssue } from '../../src/review/types.js';
 const mocks = vi.hoisted(() => ({
   execute: vi.fn(),
@@ -48,6 +49,7 @@ const files = ['src/a.ts', 'src/b.ts'].map((path) => ({
   path,
   status: 'modified',
   language: 'typescript',
+  category: 'source' as const,
   additions: 1,
   deletions: 0,
   changedLines: [1],
@@ -168,6 +170,47 @@ it('runs the selected primary once, preserves supplemental matching and validato
   expect(report.metadata.agents_used.sort()).toEqual(['custom:extra', 'custom:primary']);
   expect(report.metadata.review_complete).toBe(true);
   expect(report.metadata.tokens_used).toBe(18);
+});
+
+it('keeps format-only data changes out of the fast-mode style finding path', async () => {
+  const dataFile = files[0] as unknown as DiffFile;
+  const original = {
+    path: dataFile.path,
+    category: dataFile.category,
+    changedLines: dataFile.changedLines,
+    content: dataFile.content,
+  };
+  dataFile.path = 'conf/settings.json';
+  dataFile.category = 'data';
+  dataFile.changedLines = [2];
+  dataFile.content = `diff --git a/conf/settings.json b/conf/settings.json\n@@ -2 +2 @@\n-  "enabled": true\n+    "enabled": true`;
+  const responses: string[] = [];
+  mocks.execute.mockImplementation((options: RuntimeExecuteOptions) => ({
+    async *[Symbol.asyncIterator]() {
+      const report = options.tools!.find((tool) => tool.name === 'report_issue')!;
+      const result = await report.execute({
+        file: dataFile.path,
+        line_start: 2,
+        line_end: 2,
+        severity: 'warning',
+        category: 'style',
+        title: 'Align the JSON indentation',
+        description: 'Use two spaces for indentation.',
+        confidence: 0.99,
+      });
+      responses.push(result.content.map((part) => part.text).join('\n'));
+      yield { type: 'result', status: 'success' };
+    },
+    close: async () => {},
+  }));
+  try {
+    const { orchestrator } = await fixture({ reviewMode: 'fast', skipValidation: true });
+    const report = await review(orchestrator);
+    expect(responses.join('\n')).toContain('Issue filtered');
+    expect(report.issues).toEqual([]);
+  } finally {
+    Object.assign(dataFile, original);
+  }
 });
 
 it.each([false, true])(

@@ -2256,7 +2256,12 @@ export class StreamingReviewOrchestrator {
       // Changed lines: lines with '+' prefix in diff
       changedLinesByFile = new Map();
       for (const file of diffFiles) {
-        if (file.changedLines && file.changedLines.length > 0) {
+        // Keep the style-only gate limited to source/config code. Data-file line
+        // anchors are available for scope filtering and final dedup, not code style.
+        if (
+          (file.category === 'source' || file.category === 'config') &&
+          file.changedLines?.length
+        ) {
           changedLinesByFile.set(file.path, new Set(file.changedLines));
         }
       }
@@ -2526,7 +2531,10 @@ export class StreamingReviewOrchestrator {
 
     const originalCount = validatedIssues.length;
     const filtered = validatedIssues.filter((issue) => {
-      const changedLines = changedLinesByFile.get(posix.normalize(issue.file));
+      const changedLines =
+        typeof issue?.file === 'string'
+          ? changedLinesByFile.get(posix.normalize(issue.file))
+          : undefined;
       if (!changedLines || changedLines.size === 0) {
         return false;
       }

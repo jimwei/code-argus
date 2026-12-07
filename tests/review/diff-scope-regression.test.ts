@@ -78,6 +78,17 @@ describe('fast review diff scope regression', () => {
     );
   });
 
+  it('drops malformed file paths without throwing when a changed-line map exists', () => {
+    const { diffFiles } = preprocessDiff(diff);
+    const valid = confirmedIssue(1382);
+    const malformed = { ...valid, id: 'malformed', file: null } as unknown as ValidatedIssue;
+    const orchestrator = Object.create(StreamingReviewOrchestrator.prototype) as DiffScopeInternals;
+    orchestrator.options = { verbose: false };
+    orchestrator.progress = { info: vi.fn() };
+
+    expect(orchestrator.filterIssuesByDiffScope([valid, malformed], diffFiles)).toEqual([valid]);
+  });
+
   it('keeps confirmed changed-line issues without treating section text as code', () => {
     const { diffFiles } = preprocessDiff(diff);
     const issues = [
