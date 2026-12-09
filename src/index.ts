@@ -208,6 +208,7 @@ External Diff Options (for integration with PR systems):
   --diff-file=<path>       Read diff from file instead of computing from git
   --diff-stdin             Read diff from stdin instead of computing from git
   --commits=<sha1,sha2>    Only diff specific commits (comma-separated)
+  --pr-target=<sha>        Pin the PR target tip for net change attribution; source must be a full SHA
   --no-smart-merge-filter  Disable smart merge filtering for incremental mode
   --pr-context=<file>      PR business context JSON file (see PR Context below)
 
@@ -233,6 +234,7 @@ Runtime environment:
   OpenAI credentials   ARGUS_OPENAI_API_KEY / OPENAI_API_KEY
   ARGUS_REVIEW_STRATEGY  multi（默认）| single；CLI 参数优先，与 normal/fast 验证模式独立
   ARGUS_PRIMARY_REVIEWER  single 的 YAML 路径；空值使用内置综合定义
+  ARGUS_FULL_PROJECT_RULES  false (default) | true   (keep full style and performance project rules)
 
 主 reviewer 定义：
   YAML 使用 name、description，以及 prompt 或 prompt_file（二选一）。
@@ -279,13 +281,13 @@ Examples:
   argus review /path/to/repo feature-branch main --previous-review=./review-1.json
 
   # External diff from file (e.g., from Bitbucket API)
-  argus review /path/to/repo --diff-file=./pr.diff
+  argus review /path/to/repo "$PR_HEAD" --pr-target="$PR_TARGET" --diff-file=./pr.diff
 
   # External diff from stdin
-  curl -s "https://bitbucket.org/api/..." | argus review /path/to/repo --diff-stdin
+  argus review /path/to/repo "$PR_HEAD" --pr-target="$PR_TARGET" --diff-stdin < ./pr.diff
 
   # Only review specific commits (skip merge commits)
-  argus review /path/to/repo --commits=abc123,def456,ghi789
+  argus review /path/to/repo "$PR_HEAD" --pr-target="$PR_TARGET" --commits=abc123,def456,ghi789
 
   # With PR context (Jira integration)
   argus review /path/to/repo feature-branch main --pr-context=./pr-context.json
@@ -505,6 +507,7 @@ function parseOptions(args: string[]): {
   requireWorktree?: boolean;
   prContext?: string;
   externalDiff: ExternalDiffOptions;
+  prTarget?: string;
   local?: boolean;
 } {
   const options: {
@@ -528,6 +531,7 @@ function parseOptions(args: string[]): {
     requireWorktree?: boolean;
     prContext?: string;
     externalDiff: ExternalDiffOptions;
+    prTarget?: string;
     local?: boolean;
   } = {
     language: 'zh',
@@ -620,6 +624,8 @@ function parseOptions(args: string[]): {
       }
     } else if (arg === '--diff-stdin') {
       options.externalDiff.diffStdin = true;
+    } else if (arg.startsWith('--pr-target=')) {
+      options.prTarget = arg.slice('--pr-target='.length);
     } else if (arg.startsWith('--commits=')) {
       const commits = arg.split('=')[1];
       if (commits) {
@@ -683,7 +689,8 @@ async function runReviewCommand(
   } else if (sourceRef && targetRef) {
     sourceType = detectRefType(sourceRef);
     targetType = detectRefType(targetRef);
-    const isIncremental = sourceType === 'commit' && targetType === 'commit';
+    const isIncremental =
+      sourceType === 'commit' && targetType === 'commit' && targetRef !== options.prTarget;
     modeLabel = isIncremental ? '增量审查 (Incremental)' : '分支审查 (Branch)';
   } else {
     console.error('Error: Either refs (source/target) or external diff options are required\n');
@@ -783,6 +790,7 @@ Review Mode:   ${modeLabel}${configInfo ? '\n' + configInfo : ''}${rulesInfo ? '
     repoPath,
     sourceRef,
     targetRef,
+    prTarget: options.prTarget,
     externalDiff: externalDiffInput,
     options: {
       verbose: options.verbose,

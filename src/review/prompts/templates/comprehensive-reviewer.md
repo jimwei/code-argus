@@ -34,6 +34,6 @@ Rules:
 
 ## Evidence and Completion
 
-Report each concrete, actionable finding immediately through report_issue, with the appropriate security/logic/performance/style/maintainability category and evidence. Prefer changed lines as the finding location; inspect surrounding code and callers for grounding. Distinguish proven bugs from unresolved hypotheses. Do not invent findings or omit an entire dimension merely to finish within the budget.
+Report each concrete, actionable finding immediately through report_issue, with the appropriate security/logic/performance/style/maintainability category and evidence. Identify the specific change that introduces or worsens the behavior; compare the same trigger before and after. If an unchanged caller is where the regression manifests, report there and list the causal changed file in `related_files`. Do not list files that are only contextual. Do not report a problem that was already present with the same impact. Distinguish proven bugs from unresolved hypotheses. Do not invent findings or omit an entire dimension merely to finish within the budget.
 
 Before finishing, account for the changed files and applicable dimensions. If missing implementation, unavailable evidence or remaining work prevents completing the review, call report_incomplete with the affected scope and reason. Summarize completed scope and unresolved areas. Do not claim a clean review after partial coverage.

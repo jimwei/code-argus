@@ -28,9 +28,9 @@ import {
   getDiffWithOptions,
   getDiffByRefs,
   fetchRemote,
-  getManagedWorktree,
   getManagedWorktreeForRef,
   removeManagedWorktree,
+  resolveReviewBase,
   type WorktreeInfo,
   type ManagedWorktreeInfo,
 } from '../git/diff.js';
@@ -42,6 +42,7 @@ import {
   getCommitsBetween,
   getRefDisplayString,
   resolveRef,
+  verifyCommit,
   type GitRef,
   type ReviewMode,
 } from '../git/ref.js';
@@ -53,6 +54,7 @@ import type { AgentRuntime, RuntimeExecution, RuntimeToolDefinition } from '../r
 import { selectAgents, type AgentSelectionResult } from './agent-selector.js';
 import { LocalDiffAnalyzer } from '../analyzer/local-analyzer.js';
 import { createStreamingValidator, type StreamingValidator } from './streaming-validator.js';
+import { isFullReviewSha, ReviewChanges } from './pr-attribution.js';
 import { buildStreamingSystemPrompt, buildStreamingUserPrompt } from './prompts/streaming.js';
 import { createCoverageWarningTool, resolveIgnoreCoverageWarnings } from './coverage-policy.js';
 import { standardsToText } from './prompts/specialist.js';
@@ -232,7 +234,7 @@ export class StreamingReviewOrchestrator {
     }
   }
 
-  private getReviewExecutionMetadata() {
+  private getReviewExecutionMetadata(context: ReviewContext) {
     const executedReviewers = this.executedReviewers ?? new Set<string>();
     const incompleteReasons = this.incompleteReasons ?? [];
     const reviewerMaxTurns = this.reviewerMaxTurns ?? {};
@@ -241,6 +243,12 @@ export class StreamingReviewOrchestrator {
       review_strategy: this.options.reviewStrategy,
       primary_reviewer: this.primaryReviewer?.id,
       review_complete: incompleteReasons.length === 0,
+      ...(context.diff.mode !== 'external' &&
+      context.diff.baseSha &&
+      context.diffFiles?.length === 0 &&
+      (context.deletedFiles?.length ?? 0) === 0
+        ? { no_reviewable_changes: true }
+        : {}),
       incomplete_reasons: [...incompleteReasons],
       reviewer_max_turns: { ...reviewerMaxTurns },
     };
@@ -261,7 +269,7 @@ export class StreamingReviewOrchestrator {
       cached_input_tokens_used: 0,
       output_tokens_used: 0,
       tokens_used: 0,
-      ...this.getReviewExecutionMetadata(),
+      ...this.getReviewExecutionMetadata(context),
     };
     const report = generateReport(
       [],
@@ -273,6 +281,25 @@ export class StreamingReviewOrchestrator {
     );
     this.progress.complete(0, metadata.review_time_ms);
     return report;
+  }
+
+  private getReviewChanges(context: ReviewContext): ReviewChanges | null {
+    const { baseSha, sourceRef } = context.diff;
+    const head = sourceRef?.resolvedSha;
+    return isFullReviewSha(baseSha) && isFullReviewSha(head)
+      ? new ReviewChanges(context.repoPath, baseSha, head)
+      : null;
+  }
+
+  private resolvePrBase(repoPath: string, head: string, target: string): string {
+    try {
+      verifyCommit(repoPath, target);
+    } catch (error) {
+      if (this.options.local) throw error;
+      fetchRemote(repoPath, 'origin');
+      verifyCommit(repoPath, target);
+    }
+    return resolveReviewBase(repoPath, head, target);
   }
 
   private recordRejectedIssue(agentName: string, title: string, reason: string): void {
@@ -555,7 +582,7 @@ export class StreamingReviewOrchestrator {
           );
         }
 
-        const managedWorktree = getManagedWorktree(input.repoPath, input.sourceBranch, 'origin', {
+        const managedWorktree = getManagedWorktreeForRef(input.repoPath, context.diff.sourceRef!, {
           logger: this.createWorktreeLogger(),
           verbose: this.options.verbose,
         });
@@ -605,6 +632,7 @@ export class StreamingReviewOrchestrator {
             readLimit: this.validationTuning.readLimit,
             language: this.options.language,
             dependencyContext: context.dependencyContext,
+            reviewChanges: this.getReviewChanges(context),
             callbacks: {
               onIssueDiscovered: (issue) => {
                 this.progress.issueDiscovered(
@@ -620,7 +648,9 @@ export class StreamingReviewOrchestrator {
                 const reason =
                   issue.validation_status === 'rejected'
                     ? issue.rejection_reason || issue.grounding_evidence?.reasoning
-                    : undefined;
+                    : issue.validation_status === 'uncertain'
+                      ? issue.grounding_evidence?.reasoning
+                      : undefined;
                 this.progress.issueValidated({
                   title: issue.title,
                   file: issue.file,
@@ -876,12 +906,6 @@ export class StreamingReviewOrchestrator {
       if (this.options.verbose) {
         console.log(`[StreamingOrchestrator] Total validated issues: ${validatedIssues.length}`);
       }
-
-      // Fast mode: filter issues outside diff scope (all categories, not just style)
-      if (this.options.reviewMode === 'fast') {
-        validatedIssues = this.filterIssuesByDiffScope(validatedIssues, diffFiles);
-      }
-
       // Phase 4: Aggregate and generate report
       this.progress.phase(4, 4, '生成报告...');
       if (this.options.verbose) {
@@ -893,18 +917,7 @@ export class StreamingReviewOrchestrator {
       const aggregatedChecklist = aggregationResult.checklist;
 
       const metrics = calculateMetrics(
-        validatedIssues.map((i) => ({
-          id: i.id,
-          file: i.file,
-          line_start: i.line_start,
-          line_end: i.line_end,
-          category: i.category,
-          severity: i.severity,
-          title: i.title,
-          description: i.description,
-          confidence: i.confidence,
-          source_agent: i.source_agent,
-        })),
+        validatedIssues,
         aggregatedIssues,
         builtInSettled.status === 'fulfilled' ? diffFiles.length : 0
       );
@@ -915,7 +928,7 @@ export class StreamingReviewOrchestrator {
         cached_input_tokens_used: cachedInputTokensUsed,
         output_tokens_used: outputTokensUsed,
         tokens_used: tokensUsed,
-        ...this.getReviewExecutionMetadata(),
+        ...this.getReviewExecutionMetadata(context),
       };
 
       const report = generateReport(
@@ -977,7 +990,7 @@ export class StreamingReviewOrchestrator {
 
     // Check if using external diff mode
     const hasExternalDiff =
-      input.externalDiff?.diffContent ||
+      input.externalDiff?.diffContent !== undefined ||
       input.externalDiff?.diffFile ||
       input.externalDiff?.diffStdin ||
       input.externalDiff?.commits;
@@ -985,7 +998,11 @@ export class StreamingReviewOrchestrator {
     // Detect ref types (only if refs are provided)
     const sourceType = input.sourceRef ? detectRefType(input.sourceRef) : undefined;
     const targetType = input.targetRef ? detectRefType(input.targetRef) : undefined;
-    const isIncremental = !hasExternalDiff && sourceType === 'commit' && targetType === 'commit';
+    const isIncremental =
+      !hasExternalDiff &&
+      sourceType === 'commit' &&
+      targetType === 'commit' &&
+      input.targetRef !== input.prTarget;
 
     try {
       // Phase 1: Build review context
@@ -1254,6 +1271,7 @@ export class StreamingReviewOrchestrator {
             readLimit: this.validationTuning.readLimit,
             language: this.options.language,
             dependencyContext: context.dependencyContext,
+            reviewChanges: this.getReviewChanges(context),
             callbacks: {
               onIssueDiscovered: (issue) => {
                 this.progress.issueDiscovered(
@@ -1269,7 +1287,9 @@ export class StreamingReviewOrchestrator {
                 const reason =
                   issue.validation_status === 'rejected'
                     ? issue.rejection_reason || issue.grounding_evidence?.reasoning
-                    : undefined;
+                    : issue.validation_status === 'uncertain'
+                      ? issue.grounding_evidence?.reasoning
+                      : undefined;
                 this.progress.issueValidated({
                   title: issue.title,
                   file: issue.file,
@@ -1341,7 +1361,7 @@ export class StreamingReviewOrchestrator {
             cached_input_tokens_used: 0,
             output_tokens_used: 0,
             tokens_used: 0,
-            ...this.getReviewExecutionMetadata(),
+            ...this.getReviewExecutionMetadata(context),
             review_complete: false,
             incomplete_reasons: [skipReason],
           },
@@ -1589,12 +1609,6 @@ export class StreamingReviewOrchestrator {
       if (this.options.verbose) {
         console.log(`[StreamingOrchestrator] Total validated issues: ${validatedIssues.length}`);
       }
-
-      // Fast mode: filter issues outside diff scope (all categories, not just style)
-      if (this.options.reviewMode === 'fast') {
-        validatedIssues = this.filterIssuesByDiffScope(validatedIssues, diffFiles);
-      }
-
       // Phase 4: Aggregate and generate report
       this.progress.phase(4, 4, '生成报告...');
       if (this.options.verbose) {
@@ -1606,18 +1620,7 @@ export class StreamingReviewOrchestrator {
       const aggregatedChecklist = aggregationResult.checklist;
 
       const metrics = calculateMetrics(
-        validatedIssues.map((i) => ({
-          id: i.id,
-          file: i.file,
-          line_start: i.line_start,
-          line_end: i.line_end,
-          category: i.category,
-          severity: i.severity,
-          title: i.title,
-          description: i.description,
-          confidence: i.confidence,
-          source_agent: i.source_agent,
-        })),
+        validatedIssues,
         aggregatedIssues,
         builtInSettled.status === 'fulfilled' ? diffFiles.length : 0
       );
@@ -1628,7 +1631,7 @@ export class StreamingReviewOrchestrator {
         cached_input_tokens_used: cachedInputTokensUsed,
         output_tokens_used: outputTokensUsed,
         tokens_used: tokensUsed,
-        ...this.getReviewExecutionMetadata(),
+        ...this.getReviewExecutionMetadata(context),
       };
 
       const report = generateReport(
@@ -1776,7 +1779,7 @@ export class StreamingReviewOrchestrator {
     if (!externalDiff) return null;
 
     // Priority: diffContent > diffFile > diffStdin > commits
-    if (externalDiff.diffContent) {
+    if (externalDiff.diffContent !== undefined) {
       this.progress.progress('使用外部 diff 内容...');
       return externalDiff.diffContent;
     }
@@ -1877,6 +1880,10 @@ export class StreamingReviewOrchestrator {
     reviewMode: ReviewMode;
   }> {
     const { sourceRef: sourceRefStr, targetRef: targetRefStr, repoPath, externalDiff } = input;
+    const { prTarget } = input;
+    if (prTarget !== undefined && (!isFullReviewSha(prTarget) || !isFullReviewSha(sourceRefStr))) {
+      throw new Error('PR attribution requires full source and target commit SHAs');
+    }
 
     // Check for external diff first
     const externalDiffContent = await this.readExternalDiff(input);
@@ -1970,7 +1977,7 @@ export class StreamingReviewOrchestrator {
         } catch (error) {
           const errorMsg = error instanceof Error ? error.message : String(error);
           // If requireWorktree is enabled, fail immediately
-          if (this.options.requireWorktree) {
+          if (this.options.requireWorktree || prTarget !== undefined) {
             // Provide helpful error message - branch may have been deleted after PR merge
             const hint = errorMsg.includes('Branch not found')
               ? ' (分支可能已在 PR 合并后被删除)'
@@ -1993,11 +2000,15 @@ export class StreamingReviewOrchestrator {
           'Worktree required but no sourceRef provided. Please provide sourceRef with external diff for worktree creation.'
         );
       }
+      const baseSha =
+        prTarget !== undefined
+          ? this.resolvePrBase(repoPath, resolvedSourceRef!.resolvedSha!, prTarget)
+          : undefined;
 
       return {
         context: {
           repoPath,
-          diff: diffResult,
+          diff: { ...diffResult, sourceRef: resolvedSourceRef, baseSha },
           fileAnalyses: analysisResult.changes,
           standards,
           diffFiles,
@@ -2015,11 +2026,15 @@ export class StreamingReviewOrchestrator {
     if (!sourceRefStr || !targetRefStr) {
       throw new Error('Source and target refs are required when not using external diff');
     }
+    if (prTarget !== undefined && detectRefType(targetRefStr) !== 'commit') {
+      throw new Error('The discovery diff for a pinned PR must use a target commit, not a branch');
+    }
 
     // Detect ref types
     const sourceType = detectRefType(sourceRefStr);
     const targetType = detectRefType(targetRefStr);
-    const isIncremental = sourceType === 'commit' && targetType === 'commit';
+    const fullPrReview = prTarget !== undefined && targetRefStr === prTarget;
+    const isIncremental = !fullPrReview && sourceType === 'commit' && targetType === 'commit';
 
     // Let getDiffByRefs handle fetch logic - it will check if commits exist locally
     // and only fetch if necessary (smart fetch for incremental mode)
@@ -2040,6 +2055,7 @@ export class StreamingReviewOrchestrator {
       skipFetch: false, // Let getDiffByRefs handle smart fetch logic
       smartMergeFilter: !externalDiff?.disableSmartMergeFilter, // Use smart filtering by default
       local: this.options.local, // Pass local option
+      mergeBase: fullPrReview,
     });
     const diffSizeKB = Math.round(rawDiffResult.diff.length / 1024);
     this.progress.success(`获取 diff 完成 (${diffSizeKB} KB)`);
@@ -2087,6 +2103,10 @@ export class StreamingReviewOrchestrator {
     // 更新 diffResult 使用处理后的 diff
     const diffResult = {
       ...rawDiffResult,
+      baseSha:
+        prTarget !== undefined && !fullPrReview
+          ? this.resolvePrBase(repoPath, rawDiffResult.sourceRef!.resolvedSha!, prTarget)
+          : rawDiffResult.baseSha,
       diff: processedDiffText,
     };
 
@@ -2513,58 +2533,6 @@ export class StreamingReviewOrchestrator {
   }
 
   /**
-   * Fast mode: filter validated issues to only those within the PR diff scope.
-   * Issues whose file is not in the diff or whose line range doesn't overlap
-   * with any changed line are filtered out.
-   */
-  private filterIssuesByDiffScope(
-    validatedIssues: ValidatedIssue[],
-    diffFiles: DiffFile[]
-  ): ValidatedIssue[] {
-    // Build changed lines map from diffFiles
-    const changedLinesByFile = new Map<string, Set<number>>();
-    for (const file of diffFiles) {
-      if (file.changedLines && file.changedLines.length > 0) {
-        changedLinesByFile.set(file.path, new Set(file.changedLines));
-      }
-    }
-
-    if (changedLinesByFile.size === 0) {
-      return validatedIssues;
-    }
-
-    const originalCount = validatedIssues.length;
-    const filtered = validatedIssues.filter((issue) => {
-      const changedLines = changedLinesByFile.get(issue.file);
-      if (!changedLines || changedLines.size === 0) {
-        return false;
-      }
-
-      // Check if issue line range overlaps with any changed line
-      const lineStart = issue.line_start;
-      const lineEnd = issue.line_end || lineStart;
-      for (let line = lineStart; line <= lineEnd; line++) {
-        if (changedLines.has(line)) {
-          return true;
-        }
-      }
-      return false;
-    });
-
-    const removedCount = originalCount - filtered.length;
-    if (removedCount > 0) {
-      this.progress.info(`快速模式范围过滤: 移除 ${removedCount} 个非变更行问题`);
-      if (this.options.verbose) {
-        console.log(
-          `[StreamingOrchestrator] Fast mode scope filter: removed ${removedCount}/${originalCount} issues outside diff scope`
-        );
-      }
-    }
-
-    return filtered;
-  }
-
-  /**
    * Create runtime tools for built-in review agents.
    *
    * @param changedLinesByFile - Map of file path to set of changed line numbers (for filtering style issues)
@@ -2606,6 +2574,10 @@ Write all text (title, description, suggestion) in ${langLabel}.`,
           description: z.string().describe(`Detailed description in ${langLabel}`),
           suggestion: z.string().optional().describe(`Fix suggestion in ${langLabel}`),
           code_snippet: z.string().optional().describe('Relevant code snippet'),
+          related_files: z
+            .array(z.string().min(1))
+            .optional()
+            .describe('Repository-relative files whose changes cause this finding'),
           confidence: z.number().min(0).max(1).describe('Confidence level (0-1)'),
         },
         execute: async (args) => {
@@ -2743,6 +2715,7 @@ Write all text (title, description, suggestion) in ${langLabel}.`,
             args.category,
             args.title,
             args.description,
+            args.related_files ?? [],
           ]);
           const previousId = acceptedReports.get(reportKey);
           if (previousId) {
@@ -2764,6 +2737,7 @@ Write all text (title, description, suggestion) in ${langLabel}.`,
             description: args.description,
             suggestion: args.suggestion,
             code_snippet: args.code_snippet,
+            related_files: args.related_files,
             confidence: args.confidence,
             source_agent: agentType,
           };
@@ -3339,25 +3313,12 @@ Write all text (title, description, suggestion) in ${langLabel}.`,
     // Phase 4: Generate report
     this.progress.phase(4, 4, '生成报告...');
 
-    if (this.options.reviewMode === 'fast')
-      validatedIssues = this.filterIssuesByDiffScope(validatedIssues, diffFiles);
     const aggregationResult = aggregate(validatedIssues, allChecklists);
     const aggregatedIssues = aggregationResult.issues;
     const aggregatedChecklist = aggregationResult.checklist;
 
     const metrics = calculateMetrics(
-      validatedIssues.map((i) => ({
-        id: i.id,
-        file: i.file,
-        line_start: i.line_start,
-        line_end: i.line_end,
-        category: i.category,
-        severity: i.severity,
-        title: i.title,
-        description: i.description,
-        confidence: i.confidence,
-        source_agent: i.source_agent,
-      })),
+      validatedIssues,
       aggregatedIssues,
       segmentResults.reduce(
         (count, entry) => count + (entry.result ? entry.segment.files.length : 0),
@@ -3372,7 +3333,7 @@ Write all text (title, description, suggestion) in ${langLabel}.`,
       cached_input_tokens_used: totalCachedInputTokens,
       output_tokens_used: totalOutputTokens,
       tokens_used: totalTokens,
-      ...this.getReviewExecutionMetadata(),
+      ...this.getReviewExecutionMetadata(context),
     };
 
     const report = generateReport(

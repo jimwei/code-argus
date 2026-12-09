@@ -22,6 +22,8 @@ export interface DiffResult {
   sourceRef?: GitRef;
   /** Target reference (branch or commit) */
   targetRef?: GitRef;
+  /** Exact comparison base (a merge base for PR/branch comparisons). */
+  baseSha?: string;
   /** Review mode: 'branch' for branch comparison, 'incremental' for commit comparison */
   mode?: ReviewMode;
 }
@@ -57,6 +59,8 @@ export interface DiffByRefsOptions {
   sourceRef: string;
   /** Target reference (branch name or commit SHA) */
   targetRef: string;
+  /** Treat even two commit SHAs as a branch comparison against their merge base. */
+  mergeBase?: boolean;
   /** Remote name to use (defaults to 'origin', only used for branches in remote mode) */
   remote?: string;
   /** Skip git fetch (useful when fetch was already done, only affects branches) */

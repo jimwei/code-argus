@@ -353,25 +353,26 @@ argus review <repoPath> <source> <target> [options]
 
 以下是最常用的一组选项。完整参数以 `argus --help` 输出为准。
 
-| 选项                       | 说明                                              |
-| -------------------------- | ------------------------------------------------- | ------------ |
-| `--json-logs`              | 输出 JSON 事件流，适合服务集成                    |
-| `--language=<zh            | en>`                                              | 设置输出语言 |
-| `--review-mode=<normal     | fast>`                                            | 控制验证深度 |
-| `--skip-validation`        | 跳过问题验证，换取更快速度                        |
-| `--verbose`                | 输出更详细的调试信息                              |
-| `--config-dir=<path>`      | 自动加载配置目录内的规则、Agent 与 `.argusignore` |
-| `--rules-dir=<path>`       | 单独指定规则目录，可重复传入                      |
-| `--agents-dir=<path>`      | 单独指定自定义 Agent 目录，可重复传入             |
-| `--previous-review=<file>` | 加载历史审查结果并验证修复情况                    |
-| `--no-verify-fixes`        | 关闭修复验证                                      |
-| `--pr-context=<file>`      | 注入 PR 业务上下文，例如 Jira 信息                |
-| `--local`                  | 使用本地分支，不执行 `git fetch`                  |
-| `--require-worktree`       | 强制要求创建 worktree，失败则终止                 |
-| `--diff-file=<path>`       | 从 diff 文件读取变更，而不是实时计算 git diff     |
-| `--diff-stdin`             | 从标准输入读取 diff                               |
-| `--commits=<sha1,sha2>`    | 仅审查指定 commit 列表                            |
-| `--no-smart-merge-filter`  | 关闭增量模式下的智能 merge 过滤                   |
+| 选项                       | 说明                                                  |
+| -------------------------- | ----------------------------------------------------- | ------------ |
+| `--json-logs`              | 输出 JSON 事件流，适合服务集成                        |
+| `--language=<zh            | en>`                                                  | 设置输出语言 |
+| `--review-mode=<normal     | fast>`                                                | 控制验证深度 |
+| `--skip-validation`        | 跳过问题验证，换取更快速度                            |
+| `--verbose`                | 输出更详细的调试信息                                  |
+| `--config-dir=<path>`      | 自动加载配置目录内的规则、Agent 与 `.argusignore`     |
+| `--rules-dir=<path>`       | 单独指定规则目录，可重复传入                          |
+| `--agents-dir=<path>`      | 单独指定自定义 Agent 目录，可重复传入                 |
+| `--previous-review=<file>` | 加载历史审查结果并验证修复情况                        |
+| `--no-verify-fixes`        | 关闭修复验证                                          |
+| `--pr-context=<file>`      | 注入 PR 业务上下文，例如 Jira 信息                    |
+| `--local`                  | 使用本地分支，不执行 `git fetch`                      |
+| `--require-worktree`       | 强制要求创建 worktree，失败则终止                     |
+| `--diff-file=<path>`       | 从 diff 文件读取变更，而不是实时计算 git diff         |
+| `--diff-stdin`             | 从标准输入读取 diff                                   |
+| `--pr-target=<sha>`        | 固定 PR 目标分支 commit；源参数须为完整的 PR head SHA |
+| `--commits=<sha1,sha2>`    | 仅审查指定 commit 列表                                |
+| `--no-smart-merge-filter`  | 关闭增量模式下的智能 merge 过滤                       |
 
 ### 审查模式
 
@@ -430,12 +431,14 @@ argus review /repo feature main --pr-context=./pr-context.json
 
 ### 使用外部 diff
 
+传入完整的 PR head 与目标分支 tip SHA，以 PR 净变更验证新问题。未指定这些 commit 的外部 diff 可以发现候选问题，但不能确认归因。
+
 ```bash
-argus review /repo --diff-file=./pr.diff
+argus review /repo "$PR_HEAD" --pr-target="$PR_TARGET" --diff-file=./pr.diff
 ```
 
 ```bash
-curl -s "https://bitbucket.example.com/api/..." | argus review /repo --diff-stdin
+argus review /repo "$PR_HEAD" --pr-target="$PR_TARGET" --diff-stdin < ./pr.diff
 ```
 
 ## 配置目录约定

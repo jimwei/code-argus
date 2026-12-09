@@ -162,7 +162,7 @@ describe('primary reviewer runtime', () => {
       expect(executeMock).toHaveBeenCalledTimes(2);
       expect(error.reviewUsage.tokens).toBe(24);
       expect((orchestrator as any).rawIssuesForSkipMode).toHaveLength(1);
-      expect((orchestrator as any).getReviewExecutionMetadata().review_complete).toBe(false);
+      expect((orchestrator as any).getReviewExecutionMetadata(context).review_complete).toBe(false);
     }
   );
 
@@ -191,7 +191,7 @@ describe('primary reviewer runtime', () => {
     expect(executeMock.mock.calls.map(([options]) => options.maxTurns)).toEqual([48, 60]);
     expect(result.tokens).toBe(24);
     expect(result.cachedInputTokensUsed).toBe(8);
-    expect((orchestrator as any).getReviewExecutionMetadata().review_complete).toBe(true);
+    expect((orchestrator as any).getReviewExecutionMetadata(context).review_complete).toBe(true);
   });
 
   it('stops immediately when the primary runtime is cancelled', async () => {

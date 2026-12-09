@@ -121,6 +121,9 @@ function buildCustomAgentUserPrompt(
   sections.push('```');
   sections.push('');
   sections.push('Report every issue through the `report_issue` tool.');
+  sections.push(
+    'When the cause is in another file, include that repo-relative path in related_files; do not list files that are only context.'
+  );
 
   return sections.join('\n');
 }
@@ -135,6 +138,7 @@ interface ReportIssueArgs {
   description: string;
   suggestion?: string;
   code_snippet?: string;
+  related_files?: string[];
   confidence: number;
 }
 
@@ -177,6 +181,10 @@ Write all text (title, description, suggestion) in ${langLabel}.`,
         description: z.string().describe(`Detailed description in ${langLabel}`),
         suggestion: z.string().optional().describe(`Fix suggestion in ${langLabel}`),
         code_snippet: z.string().optional().describe('Relevant code snippet'),
+        related_files: z
+          .array(z.string().min(1))
+          .optional()
+          .describe('Repository-relative files whose changes cause this finding'),
         confidence: z.number().min(0).max(1).describe('Confidence level (0-1)'),
       },
       async execute(args) {
@@ -236,6 +244,7 @@ Write all text (title, description, suggestion) in ${langLabel}.`,
           title: args.title,
           description: args.description,
           suggestion: args.suggestion,
+          related_files: args.related_files,
           code_snippet: args.code_snippet,
           confidence: args.confidence,
           source_agent: agent.id as RawIssue['source_agent'],
@@ -283,6 +292,7 @@ export async function executeCustomAgent(
       title: rawIssue.title,
       description: rawIssue.description,
       suggestion: rawIssue.suggestion,
+      related_files: rawIssue.related_files,
       confidence: rawIssue.confidence,
       source_agent: agent.id,
     };
@@ -516,6 +526,7 @@ export function customIssuesToRawIssues(results: CustomAgentResult[]): RawIssue[
         severity: issue.severity,
         title: issue.title,
         description: issue.description,
+        related_files: issue.related_files,
         suggestion: issue.suggestion,
         confidence: issue.confidence,
         source_agent: issue.source_agent as RawIssue['source_agent'],

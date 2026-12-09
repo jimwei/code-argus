@@ -174,6 +174,7 @@ You MUST use the **report_issue** tool to report each issue you find.
 - \`description\`: Detailed description in ${lang} (string)
 - \`suggestion\`: Fix suggestion in ${lang} (optional string)
 - \`code_snippet\`: Relevant code (optional string)
+- \`related_files\`: Repository-relative files containing changes that cause the finding when its symptom is elsewhere (optional string array)
 - \`confidence\`: 0.0-1.0 how confident you are (number)
 
 **Example**:
@@ -195,6 +196,7 @@ report_issue({
 
 **IMPORTANT**:
 - Report issues ONE BY ONE as you find them
+- When the symptom is in an unchanged or different file, include the causal changed file(s) in \`related_files\`; do not list files that are only context
 - Don't wait until the end to report all issues
 - Prefer early reporting of concrete, high-confidence findings over exhaustive exploration
 - If turns are constrained, prioritize the most important 1-3 issues first
@@ -432,8 +434,11 @@ export function buildStreamingUserPrompt(
   }
 
   if (params.projectRules) {
+    const fullProjectRules = /^(1|true|yes|on)$/i.test(
+      process.env.ARGUS_FULL_PROJECT_RULES?.trim() ?? ''
+    );
     sections.push(
-      contextMode.useConciseRules
+      contextMode.useConciseRules && !fullProjectRules
         ? takeFirstNonEmptyLines(params.projectRules, 10)
         : params.projectRules
     );

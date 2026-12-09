@@ -11,7 +11,10 @@ vi.mock('../../src/runtime/factory.js', () => ({
   createRuntimeFromEnv: createRuntimeFromEnvMock,
 }));
 
-import { executeCustomAgent } from '../../src/review/custom-agents/executor.js';
+import {
+  customIssuesToRawIssues,
+  executeCustomAgent,
+} from '../../src/review/custom-agents/executor.js';
 import type { LoadedCustomAgent } from '../../src/review/custom-agents/types.js';
 
 function createAgent(): LoadedCustomAgent {
@@ -56,6 +59,7 @@ describe('custom agent executor runtime bridge', () => {
             title: 'Missing error handling',
             description: 'The new API path swallows failures.',
             suggestion: 'Handle and surface network failures.',
+            related_files: ['src/api/client.ts'],
             confidence: 0.9,
           });
 
@@ -102,8 +106,10 @@ describe('custom agent executor runtime bridge', () => {
       title: 'Missing error handling',
       description: 'The new API path swallows failures.',
       suggestion: 'Handle and surface network failures.',
+      related_files: ['src/api/client.ts'],
       source_agent: 'custom:test-agent',
     });
+    expect(customIssuesToRawIssues([result])[0]?.related_files).toEqual(['src/api/client.ts']);
     expect(result.input_tokens_used).toBe(11);
     expect(result.output_tokens_used).toBe(7);
     expect(result.tokens_used).toBe(18);

@@ -111,6 +111,16 @@ describe('Validation Prompts', () => {
       expect(securityPrompt).not.toContain('Style Issue Validation Rules');
       expect(logicPrompt).not.toContain('Performance Issue Validation Rules');
     });
+
+    it('uses behavior evidence instead of pattern counts in both validation modes', () => {
+      for (const fastMode of [false, true]) {
+        const prompt = buildValidationSystemPrompt('logic', { fastMode });
+        expect(prompt).toContain('Repeated patterns alone do not prove a behavior is intended');
+        expect(prompt).toContain(
+          'A newly added URL, route, resource, or caller may introduce a risk'
+        );
+      }
+    });
   });
 
   describe('getValidationPromptConfig', () => {

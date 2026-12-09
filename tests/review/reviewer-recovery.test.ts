@@ -71,7 +71,7 @@ describe('bounded reviewer recovery', () => {
       await vi.advanceTimersByTimeAsync(2_000);
       expect((await pending).tokens).toBe(24);
       expect(execute).toHaveBeenCalledTimes(2);
-      expect((orchestrator as any).getReviewExecutionMetadata().review_complete).toBe(true);
+      expect((orchestrator as any).getReviewExecutionMetadata(context).review_complete).toBe(true);
     }
   );
 
@@ -96,7 +96,7 @@ describe('bounded reviewer recovery', () => {
     await vi.advanceTimersByTimeAsync(2_000);
     expect((await pending).tokens).toBe(24);
     expect((orchestrator as any).rawIssuesForSkipMode).toHaveLength(1);
-    expect((orchestrator as any).getReviewExecutionMetadata().review_complete).toBe(true);
+    expect((orchestrator as any).getReviewExecutionMetadata(context).review_complete).toBe(true);
   });
 
   it('retains partial findings, all known usage and the reason after exhausting both attempts', async () => {
@@ -115,7 +115,7 @@ describe('bounded reviewer recovery', () => {
     expect(error.reviewUsage).toMatchObject({ tokens: 24, cachedInputTokensUsed: 8 });
     expect(execute).toHaveBeenCalledTimes(2);
     expect((orchestrator as any).rawIssuesForSkipMode).toHaveLength(1);
-    expect((orchestrator as any).getReviewExecutionMetadata()).toMatchObject({
+    expect((orchestrator as any).getReviewExecutionMetadata(context)).toMatchObject({
       review_complete: false,
       incomplete_reasons: [expect.stringContaining('HTTP 502 broken stream')],
     });

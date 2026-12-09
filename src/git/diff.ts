@@ -72,6 +72,14 @@ export function fetchRemote(repoPath: string, remote: string = 'origin'): boolea
   return fetchWithLockSync(repoPath, remote);
 }
 
+export function resolveReviewBase(repoPath: string, head: string, target: string): string {
+  const base = gitExec(['--no-replace-objects', 'merge-base', '--all', head, target], {
+    cwd: repoPath,
+  }).trim();
+  if (!/^[a-f0-9]{40}$/i.test(base)) throw new Error('Review requires a unique merge base');
+  return base;
+}
+
 /**
  * Get git diff between two remote branches using three-dot syntax
  *
@@ -125,21 +133,13 @@ export function getDiffWithOptions(options: DiffOptions): DiffResult {
     fetchRemote(absolutePath, remote);
   }
 
-  // Build branch references (local or remote)
-  let sourceRef: string;
-  let targetRef: string;
-  if (local) {
-    sourceRef = sourceBranch;
-    targetRef = targetBranch;
-  } else {
-    sourceRef = `${remote}/${sourceBranch}`;
-    targetRef = `${remote}/${targetBranch}`;
-  }
-
   // Execute three-dot diff: targetBranch...sourceBranch
   // This finds the merge base and shows only changes from sourceBranch
   try {
-    const diff = gitExec(['diff', `${targetRef}...${sourceRef}`], {
+    const sourceRef = resolveRef(absolutePath, sourceBranch, remote, local);
+    const targetRef = resolveRef(absolutePath, targetBranch, remote, local);
+    const baseSha = resolveReviewBase(absolutePath, sourceRef.resolvedSha!, targetRef.resolvedSha!);
+    const diff = gitExec(['--no-replace-objects', 'diff', baseSha, sourceRef.resolvedSha!, '--'], {
       cwd: absolutePath,
       maxBuffer: 10 * 1024 * 1024, // 10MB buffer for large diffs
     });
@@ -150,11 +150,14 @@ export function getDiffWithOptions(options: DiffOptions): DiffResult {
       targetBranch,
       repoPath: absolutePath,
       remote,
+      sourceRef,
+      targetRef,
+      baseSha,
     };
   } catch (error: unknown) {
     const err = error as { stderr?: string; message?: string };
     throw new GitError(
-      `Failed to get diff between ${targetRef}...${sourceRef}`,
+      `Failed to get diff between ${targetBranch} and ${sourceBranch}`,
       'DIFF_FAILED',
       err.stderr || err.message
     );
@@ -178,6 +181,7 @@ export function getDiffByRefs(options: DiffByRefsOptions): DiffResult {
     repoPath,
     sourceRef: sourceRefStr,
     targetRef: targetRefStr,
+    mergeBase = false,
     remote = 'origin',
     skipFetch = false,
     smartMergeFilter = true, // Default to smart filtering
@@ -189,12 +193,12 @@ export function getDiffByRefs(options: DiffByRefsOptions): DiffResult {
   // Detect reference types
   const sourceType = detectRefType(sourceRefStr);
   const targetType = detectRefType(targetRefStr);
-  const isIncremental = sourceType === 'commit' && targetType === 'commit';
+  const isIncremental = !mergeBase && sourceType === 'commit' && targetType === 'commit';
 
   // For incremental mode, check if commits exist locally first
   // If not, we need to fetch to get them from remote
   let needsFetch = !skipFetch && !local; // Skip fetch in local mode
-  if (isIncremental && !skipFetch) {
+  if (sourceType === 'commit' && targetType === 'commit' && !skipFetch) {
     // Try to verify commits exist locally
     try {
       gitExec(['cat-file', '-t', sourceRefStr], { cwd: absolutePath });
@@ -216,7 +220,10 @@ export function getDiffByRefs(options: DiffByRefsOptions): DiffResult {
   // Resolve references (pass local flag)
   const sourceRef = resolveRef(absolutePath, sourceRefStr, remote, local);
   const targetRef = resolveRef(absolutePath, targetRefStr, remote, local);
-  const mode = determineReviewMode(sourceRef, targetRef);
+  const mode = mergeBase ? 'branch' : determineReviewMode(sourceRef, targetRef);
+  const baseSha = isIncremental
+    ? targetRef.resolvedSha!
+    : resolveReviewBase(absolutePath, sourceRef.resolvedSha!, targetRef.resolvedSha!);
 
   // Build diff based on mode
   let diff: string;
@@ -235,10 +242,13 @@ export function getDiffByRefs(options: DiffByRefsOptions): DiffResult {
     // Legacy incremental mode: simple two-dot diff between commits
     // WARNING: This includes all changes from merged branches!
     try {
-      diff = gitExec(['diff', `${targetRef.resolvedSha}..${sourceRef.resolvedSha}`], {
-        cwd: absolutePath,
-        maxBuffer: 10 * 1024 * 1024,
-      });
+      diff = gitExec(
+        ['--no-replace-objects', 'diff', `${targetRef.resolvedSha}..${sourceRef.resolvedSha}`],
+        {
+          cwd: absolutePath,
+          maxBuffer: 10 * 1024 * 1024,
+        }
+      );
     } catch (error: unknown) {
       const err = error as { stderr?: string; message?: string };
       throw new GitError(
@@ -248,30 +258,16 @@ export function getDiffByRefs(options: DiffByRefsOptions): DiffResult {
       );
     }
   } else {
-    // Branch mode: three-dot diff
-    let sourceArg: string;
-    let targetArg: string;
-
-    if (local) {
-      // Local mode: use branch names directly (or resolved SHA for commits)
-      sourceArg = sourceRef.type === 'commit' ? sourceRef.resolvedSha! : sourceRef.value;
-      targetArg = targetRef.type === 'commit' ? targetRef.resolvedSha! : targetRef.value;
-    } else {
-      // Remote mode: use origin/branch format
-      sourceArg =
-        sourceRef.type === 'commit' ? sourceRef.resolvedSha! : `${remote}/${sourceRef.value}`;
-      targetArg =
-        targetRef.type === 'commit' ? targetRef.resolvedSha! : `${remote}/${targetRef.value}`;
-    }
+    // Use the same pinned merge base/head for discovery and for attribution.
     try {
-      diff = gitExec(['diff', `${targetArg}...${sourceArg}`], {
+      diff = gitExec(['--no-replace-objects', 'diff', baseSha, sourceRef.resolvedSha!, '--'], {
         cwd: absolutePath,
         maxBuffer: 10 * 1024 * 1024, // 10MB buffer for large diffs
       });
     } catch (error: unknown) {
       const err = error as { stderr?: string; message?: string };
       throw new GitError(
-        `Failed to get diff between ${targetArg} and ${sourceArg}`,
+        `Failed to get diff between ${targetRef.value} and ${sourceRef.value}`,
         'DIFF_FAILED',
         err.stderr || err.message
       );
@@ -288,6 +284,7 @@ export function getDiffByRefs(options: DiffByRefsOptions): DiffResult {
     // New fields
     sourceRef,
     targetRef,
+    baseSha,
     mode,
   };
 }
@@ -535,9 +532,12 @@ export function getCommitsWithParents(
   try {
     // Get commits in reverse chronological order with parent info
     // Format: SHA PARENT1 PARENT2 ... (space separated)
-    const output = gitExec(['log', '--format=%H %P', `${targetSha}..${sourceSha}`], {
-      cwd: absolutePath,
-    }).trim();
+    const output = gitExec(
+      ['--no-replace-objects', 'log', '--format=%H %P', `${targetSha}..${sourceSha}`],
+      {
+        cwd: absolutePath,
+      }
+    ).trim();
 
     if (!output) return [];
 
@@ -572,7 +572,7 @@ function getCommitDiff(repoPath: string, sha: string): string {
   const absolutePath = resolve(repoPath);
 
   try {
-    return gitExec(['diff', `${sha}^..${sha}`], {
+    return gitExec(['--no-replace-objects', 'diff', `${sha}^..${sha}`], {
       cwd: absolutePath,
       maxBuffer: 10 * 1024 * 1024,
     });
@@ -580,7 +580,7 @@ function getCommitDiff(repoPath: string, sha: string): string {
     // If commit has no parent (initial commit), use git show to get the diff
     // git show displays the commit's changes in patch format
     try {
-      return gitExec(['show', sha, '--format=', '--patch'], {
+      return gitExec(['--no-replace-objects', 'show', sha, '--format=', '--patch'], {
         cwd: absolutePath,
         maxBuffer: 10 * 1024 * 1024,
       });
@@ -607,7 +607,7 @@ function getMergeCommitOwnChanges(repoPath: string, mergeSha: string): string {
   try {
     // --cc shows combined diff for merge commits
     // Only outputs hunks where the merge result differs from ALL parents
-    const output = gitExec(['diff-tree', '-p', '--cc', mergeSha], {
+    const output = gitExec(['--no-replace-objects', 'diff-tree', '-p', '--cc', mergeSha], {
       cwd: absolutePath,
       maxBuffer: 10 * 1024 * 1024,
     }).trim();
