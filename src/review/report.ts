@@ -233,12 +233,25 @@ export function calculateMetrics(
     bySeverity[normalizeSeverity(issue.severity)]++;
     byCategory[normalizeIssueCategory(issue.category)]++;
   }
+  const inputHasStatuses = rawIssues.some((issue) => 'validation_status' in issue);
+  const reportedUncertain = validatedIssues.filter(
+    (issue) => issue.validation_status === 'uncertain'
+  ).length;
+  const uncertainInInput = rawIssues.filter(
+    (issue) => 'validation_status' in issue && issue.validation_status === 'uncertain'
+  ).length;
+  const uncertain = Math.max(uncertainInInput, reportedUncertain);
+  const rejected = inputHasStatuses
+    ? rawIssues.filter(
+        (issue) => 'validation_status' in issue && issue.validation_status === 'rejected'
+      ).length
+    : rawIssues.length - validatedIssues.length - Math.max(0, uncertain - reportedUncertain);
 
   return {
     total_scanned: rawIssues.length,
     confirmed: validatedIssues.filter((i) => i.validation_status === 'confirmed').length,
-    rejected: rawIssues.length - validatedIssues.length,
-    uncertain: validatedIssues.filter((i) => i.validation_status === 'uncertain').length,
+    rejected,
+    uncertain,
     by_severity: bySeverity,
     by_category: byCategory,
     files_reviewed: filesReviewed,

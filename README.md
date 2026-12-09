@@ -418,6 +418,7 @@ Reference auto-detection:
 | `--require-worktree`          | Require worktree creation or fail                                           |
 | `--diff-file=<path>`          | Read diff input from a file                                                 |
 | `--diff-stdin`                | Read diff input from stdin                                                  |
+| `--pr-target=<sha>`           | Pin the target tip for PR attribution; use the full PR head SHA as source   |
 | `--commits=<sha1,sha2>`       | Review only the specified commits                                           |
 | `--no-smart-merge-filter`     | Disable smart merge filtering                                               |
 
@@ -484,12 +485,14 @@ argus review /repo feature main --pr-context=./pr-context.json
 
 ### External diff input
 
+Pass the exact PR head and target tip to validate new findings against the PR's net changes. An external diff without those commits can discover candidates but cannot confirm them.
+
 ```bash
-argus review /repo --diff-file=./pr.diff
+argus review /repo "$PR_HEAD" --pr-target="$PR_TARGET" --diff-file=./pr.diff
 ```
 
 ```bash
-curl -s "https://bitbucket.example.com/api/..." | argus review /repo --diff-stdin
+argus review /repo "$PR_HEAD" --pr-target="$PR_TARGET" --diff-stdin < ./pr.diff
 ```
 
 ## Configuration Directory Convention

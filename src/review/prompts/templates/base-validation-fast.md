@@ -24,10 +24,11 @@ When validating issues, follow this priority order:
    - Example: Rule says "禁止使用 any 类型" → Even if 100+ files use `any`, new usage should still be flagged
    - The rule represents the team's intent to improve, not the current state
 
-2. **No Explicit Rule → Follow Project Convention**
-   - If there's no explicit rule about the pattern, use the project's existing practice as the standard
-   - If 3+ places use the same pattern, it's likely intentional and should be **rejected**
-   - Focus on deviations from established patterns, not theoretical best practices
+2. **Conventions are evidence, not a verdict**
+   - Repeated patterns alone do not prove a behavior is intended, safe, or present on the same execution path. Do not reject a functional finding just because 3+ existing sites share the pattern.
+   - For behavioral, security, performance, compatibility, and cache/versioning findings, compare the exact trigger and affected resource/path at base and head. Inspect relevant callers, tests, helpers, and comments for the runtime contract.
+   - A newly added URL, route, resource, or caller may introduce a risk even when neighboring legacy paths have a similar omission. Follow documented helper contracts even if some existing call sites violate them.
+   - Reject based on convention only for subjective style findings without objective runtime impact, or when evidence proves the same behavior already affected this exact path at base or is mitigated.
 
 3. **How to Check for Rules**
    - Project rules will be provided in the prompt as "Project-Specific Review Guidelines"

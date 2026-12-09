@@ -307,18 +307,8 @@ export class WorktreeManager {
       this.cleanupStaleWorktrees(repoPath);
     }
 
-    // Determine the checkout ref and naming key
-    let checkoutRef: string;
-    if (ref.type === 'commit') {
-      // Use SHA for commits
-      checkoutRef = ref.resolvedSha || ref.value;
-    } else if (ref.remote) {
-      // Remote mode: use remote/branch
-      checkoutRef = `${ref.remote}/${ref.value}`;
-    } else {
-      // Local mode: use branch name directly
-      checkoutRef = ref.value;
-    }
+    // Read the same commit used for the diff even if the branch moves after resolution.
+    const checkoutRef = ref.resolvedSha ?? (ref.remote ? `${ref.remote}/${ref.value}` : ref.value);
 
     // For commits, use short SHA for directory name; for branches, use branch name
     const nameKey = ref.type === 'commit' ? (ref.resolvedSha || ref.value).slice(0, 12) : ref.value;

@@ -384,6 +384,8 @@ export interface CustomAgentIssue {
    * Fix suggestion
    */
   suggestion?: string;
+  /** Files whose changes cause this finding when its symptom is elsewhere. */
+  related_files?: string[];
 
   /**
    * Confidence score (0-1)

@@ -25,11 +25,20 @@ import {
 } from './constants.js';
 import { extractJSON } from './utils/json-parser.js';
 import { buildValidationSystemPrompt } from './prompts/validation.js';
-import { getHighSignalValidationPolicy } from './high-signal-policy.js';
+import {
+  getHighSignalValidationPolicy,
+  shouldIncludeIssueInFinalReport,
+} from './high-signal-policy.js';
 import { createRepoContextTools } from '../runtime/repo-context-tools.js';
 import type { FrontendDependencyContext } from './dependency-context/types.js';
 import { formatFrontendDependencyContext } from './dependency-context/extractor.js';
 import { calculateRetryDelayMs, getRetryAfterMs, waitForRetry } from './retry-policy.js';
+import {
+  ATTRIBUTION_INSTRUCTIONS,
+  createAttributionTools,
+  IssueAttribution,
+  type ReviewChanges,
+} from './pr-attribution.js';
 
 /** Maximum number of times to retry a crashed session */
 const MAX_SESSION_CRASH_RETRIES = 2;
@@ -156,6 +165,8 @@ export interface StreamingValidatorOptions {
   abortController?: AbortController;
   /** Frontend dependency grounding for version-sensitive validation */
   dependencyContext?: FrontendDependencyContext;
+  /** Pinned PR/comparison evidence, or null when the review could not establish it. */
+  reviewChanges?: ReviewChanges | null;
 }
 
 /**
@@ -177,6 +188,7 @@ interface ResolvedOptions {
   language: 'en' | 'zh';
   abortController?: AbortController;
   dependencyContext?: FrontendDependencyContext;
+  reviewChanges?: ReviewChanges | null;
 }
 
 /**
@@ -194,6 +206,7 @@ interface ParsedValidationResponse {
   rejection_reason?: string;
   revised_description?: string;
   revised_severity?: 'critical' | 'error' | 'warning' | 'suggestion';
+  pr_attribution?: unknown;
 }
 
 /**
@@ -288,6 +301,7 @@ export class StreamingValidator {
       language: options.language ?? 'zh',
       abortController: options.abortController,
       dependencyContext: options.dependencyContext,
+      reviewChanges: options.reviewChanges,
     };
   }
 
@@ -361,6 +375,16 @@ export class StreamingValidator {
     }
 
     this.totalEnqueued++;
+
+    if (this.options.reviewChanges === null) {
+      const reason = 'PR attribution unavailable: exact base and head revisions are required';
+      this.recordIncomplete(reason);
+      this.completeIssue(
+        this.getOrCreateSession(file),
+        this.createUncertainIssue(normalizedIssue, reason)
+      );
+      return null;
+    }
 
     const cancellationReason = this.getStopReason();
     if (cancellationReason) {
@@ -547,6 +571,18 @@ export class StreamingValidator {
 
   private completeIssue(session: FileSession, issue: ValidatedIssue): void {
     if (session.results.some((result) => result.id === issue.id)) return;
+    // A streamed confirmation must survive the same reporting policy as the final report.
+    if (
+      this.options.reviewChanges !== undefined &&
+      issue.validation_status === 'confirmed' &&
+      !shouldIncludeIssueInFinalReport(issue)
+    ) {
+      issue = {
+        ...issue,
+        validation_status: 'rejected',
+        rejection_reason: 'Finding does not meet the report signal threshold',
+      };
+    }
     session.results.push(issue);
     this.completedCount++;
     this.options.callbacks?.onIssueValidated?.(issue);
@@ -642,6 +678,19 @@ export class StreamingValidator {
     let currentIssue: RawIssue | null = null;
     let currentRound = 0;
     let currentResponses: ParsedValidationResponse[] = [];
+    let attribution: IssueAttribution | undefined;
+    const attributionTools = this.options.reviewChanges
+      ? createAttributionTools(() => attribution)
+      : [];
+
+    const beginIssue = (issue: RawIssue) => {
+      currentRound = 1;
+      currentResponses = [];
+      attribution = this.options.reviewChanges
+        ? new IssueAttribution(this.options.reviewChanges, issue)
+        : undefined;
+      return issue;
+    };
 
     const waitForNewIssue = (): Promise<boolean> => {
       return new Promise((resolve) => {
@@ -704,7 +753,9 @@ export class StreamingValidator {
       const dependencyRules = dependencyContextText
         ? `${dependencyContextText}\n\nGrounding rule:\n- Reject version-sensitive suggestions that exceed these grounded versions.\n- If the suggested API requires a newer package version, reject it unless the issue explicitly calls out the upgrade requirement.\n- Treat compatibility notes as authoritative. Reject issues that rely on older framework conventions contradicted by these grounded versions.\n\n`
         : '';
-      const userPrompt = `${dependencyRules}${this.buildUserPrompt(issue)}`;
+      const userPrompt = `${dependencyRules}${this.buildUserPrompt(issue)}${
+        attribution ? `\n\n${ATTRIBUTION_INSTRUCTIONS}` : ''
+      }`;
 
       if (isFirst) {
         return `${systemPrompt}\n\n${userPrompt}`;
@@ -771,11 +822,48 @@ export class StreamingValidator {
       }
     };
 
-    const completeCurrentIssue = (validatedIssue: ValidatedIssue) => {
+    const completeCurrentIssue = async (validatedIssue: ValidatedIssue) => {
+      if (validatedIssue.validation_status === 'confirmed' && attribution) {
+        const claim = currentResponses.findLast(
+          (response) => response.validation_status === 'confirmed'
+        )?.pr_attribution;
+        this.options.callbacks?.onValidationActivity?.(
+          validatedIssue.id,
+          validatedIssue.title,
+          'Independently checking PR attribution...'
+        );
+        try {
+          const audit = await attribution.audit(claim, runtime, abortController);
+          session.inputTokensUsed += audit.usage?.inputTokens ?? 0;
+          session.cachedInputTokensUsed += audit.usage?.cachedInputTokens ?? 0;
+          session.outputTokensUsed += audit.usage?.outputTokens ?? 0;
+          session.tokensUsed += (audit.usage?.inputTokens ?? 0) + (audit.usage?.outputTokens ?? 0);
+          validatedIssue.validation_status = audit.status;
+          validatedIssue.grounding_evidence.reasoning += `\nPR attribution: ${audit.reason}`;
+          if (audit.status === 'rejected') validatedIssue.rejection_reason = audit.reason;
+          if (audit.status === 'uncertain') validatedIssue.final_confidence = 0.5;
+        } catch (error) {
+          const reason = `Independent PR attribution verification failed: ${getFailureReason(error)}`;
+          this.recordIncomplete(reason);
+          validatedIssue.validation_status = 'uncertain';
+          validatedIssue.final_confidence = 0.5;
+          validatedIssue.grounding_evidence.reasoning += `\n${reason}`;
+        }
+      }
+      throwIfStopped();
+      const roundHistory = currentResponses
+        .map((response, index) => `R${index + 1}:${response.validation_status}`)
+        .join(' -> ');
+      console.log(
+        `[Validator-Summary] Issue="${validatedIssue.title.slice(0, 40)}" ` +
+          `Rounds=${currentRound} History=[${roundHistory}] ` +
+          `Final=${validatedIssue.validation_status} SessionTokens=${session.tokensUsed}`
+      );
       this.completeIssue(session, validatedIssue);
       currentIssue = null;
       currentRound = 0;
       currentResponses = [];
+      attribution = undefined;
     };
 
     session.cancelPending = (reason: string) => {
@@ -797,9 +885,7 @@ export class StreamingValidator {
         return false;
       }
 
-      currentIssue = nextIssue;
-      currentRound = 1;
-      currentResponses = [];
+      currentIssue = beginIssue(nextIssue);
       sendMessage(buildIssuePrompt(nextIssue, false));
       return true;
     };
@@ -828,21 +914,17 @@ export class StreamingValidator {
       // OpenAI validator sessions can accumulate enough prior turns and tool output
       // to trip context_length_exceeded on later same-file issues.
       while (true) {
-        currentIssue = await getNextIssue();
-        if (!currentIssue) {
-          return;
-        }
-
-        currentRound = 1;
-        currentResponses = [];
+        const issue = await getNextIssue();
+        if (!issue) return;
+        currentIssue = beginIssue(issue);
         const configuredReadLimit = this.options.readLimit;
         const repoContextTools = createRepoContextTools(this.options.repoPath, {
           defaultReadLimit: configuredReadLimit ?? OPENAI_VALIDATION_DEFAULT_READ_LIMIT,
           maxReadLimit: configuredReadLimit ?? OPENAI_VALIDATION_MAX_READ_LIMIT,
           focusedReadWindow: {
-            filePath: currentIssue.file,
-            lineStart: currentIssue.line_start,
-            lineEnd: currentIssue.line_end,
+            filePath: issue.file,
+            lineStart: issue.line_start,
+            lineEnd: issue.line_end,
             contextLines: OPENAI_VALIDATION_READ_CONTEXT_LINES,
           },
         });
@@ -858,7 +940,7 @@ export class StreamingValidator {
         });
 
         const promptQueue: Array<RuntimePromptMessage | null> = [
-          toPromptMessage(buildIssuePrompt(currentIssue, true)),
+          toPromptMessage(buildIssuePrompt(issue, true)),
         ];
         let resolveNextPrompt: ((prompt: RuntimePromptMessage | null) => void) | null = null;
 
@@ -921,7 +1003,7 @@ export class StreamingValidator {
             : {}),
           settingSources: ['project'],
           abortController,
-          tools: repoContextTools,
+          tools: [...repoContextTools, ...attributionTools],
         });
 
         try {
@@ -972,7 +1054,7 @@ export class StreamingValidator {
               throwIfStopped();
               if (event.status === 'success') {
                 const responseText = event.text || lastAssistantText;
-                const response = this.parseResponse(responseText);
+                const response = this.parseResponse(responseText, attribution);
 
                 if (!response) {
                   throw new Error(
@@ -1006,15 +1088,18 @@ export class StreamingValidator {
 
                 if (shouldContinueChallenge) {
                   currentRound++;
+                  const challengePrompt = this.buildChallengePrompt(
+                    currentIssue!,
+                    response,
+                    currentRound,
+                    currentResponses.length >= 2
+                      ? currentResponses[currentResponses.length - 2]
+                      : undefined
+                  );
                   sendPrompt(
-                    this.buildChallengePrompt(
-                      currentIssue!,
-                      response,
-                      currentRound,
-                      currentResponses.length >= 2
-                        ? currentResponses[currentResponses.length - 2]
-                        : undefined
-                    )
+                    attribution
+                      ? `${challengePrompt}\n\n${ATTRIBUTION_INSTRUCTIONS}`
+                      : challengePrompt
                   );
                   continue;
                 }
@@ -1027,15 +1112,6 @@ export class StreamingValidator {
                         currentIssue!,
                         currentRound >= 2 ? 'Multi-round validation' : 'Single-round validation'
                       );
-
-                const roundHistory = currentResponses
-                  .map((roundResponse, index) => `R${index + 1}:${roundResponse.validation_status}`)
-                  .join(' -> ');
-                console.log(
-                  `[Validator-Summary] Issue="${currentIssue?.title?.slice(0, 40)}" ` +
-                    `Rounds=${currentRound} History=[${roundHistory}] ` +
-                    `Final=${finalizedIssue.validation_status} SessionTokens=${session.tokensUsed}`
-                );
 
                 endPromptStream();
                 continue;
@@ -1080,7 +1156,7 @@ export class StreamingValidator {
         }
 
         throwIfStopped();
-        completeCurrentIssue(finalizedIssue!);
+        await completeCurrentIssue(finalizedIssue!);
       }
     };
 
@@ -1089,12 +1165,13 @@ export class StreamingValidator {
       throwIfStopped();
       runtime = createRuntimeFromEnv();
       if (runtime.kind !== 'openai-responses') {
-        currentIssue = await getNextIssue();
-        if (!currentIssue) {
+        const issue = await getNextIssue();
+        if (!issue) {
           session.isProcessing = false;
           session.isClosed = true;
           return;
         }
+        currentIssue = beginIssue(issue);
       }
 
       const firstPrompt = currentIssue ? buildIssuePrompt(currentIssue, true) : '';
@@ -1144,8 +1221,6 @@ export class StreamingValidator {
       if (runtime.kind === 'openai-responses') {
         await runOpenAIWithFreshExecutions();
       } else {
-        const repoContextTools: ReturnType<typeof createRepoContextTools> = [];
-
         throwIfStopped();
         execution = runtime.execute({
           prompt: messageGenerator(),
@@ -1157,7 +1232,7 @@ export class StreamingValidator {
             : {}),
           settingSources: ['project'],
           abortController,
-          ...(repoContextTools.length > 0 ? { tools: repoContextTools } : {}),
+          ...(attributionTools.length > 0 ? { tools: attributionTools } : {}),
         });
 
         sendMessage(firstPrompt);
@@ -1209,7 +1284,7 @@ export class StreamingValidator {
           throwIfStopped();
           if (event.status === 'success') {
             const responseText = event.text || lastAssistantText;
-            const response = this.parseResponse(responseText);
+            const response = this.parseResponse(responseText, attribution);
 
             if (!response) {
               throw new Error(`Validator response could not be parsed in round ${currentRound}`);
@@ -1250,7 +1325,9 @@ export class StreamingValidator {
                   ? currentResponses[currentResponses.length - 2]
                   : undefined
               );
-              sendMessage(challengePrompt);
+              sendMessage(
+                attribution ? `${challengePrompt}\n\n${ATTRIBUTION_INSTRUCTIONS}` : challengePrompt
+              );
               continue;
             }
 
@@ -1268,16 +1345,7 @@ export class StreamingValidator {
               validatedIssue = this.responseToValidatedIssue(response, currentIssue!, note);
             }
 
-            const roundHistory = currentResponses
-              .map((r, i) => `R${i + 1}:${r.validation_status}`)
-              .join(' -> ');
-            console.log(
-              `[Validator-Summary] Issue="${currentIssue?.title?.slice(0, 40)}" ` +
-                `Rounds=${currentRound} History=[${roundHistory}] ` +
-                `Final=${validatedIssue.validation_status} SessionTokens=${session.tokensUsed}`
-            );
-
-            completeCurrentIssue(validatedIssue);
+            await completeCurrentIssue(validatedIssue);
             await advanceToNextIssue();
             continue;
           }
@@ -1505,7 +1573,10 @@ ${codeSnippet ? `**代码片段**:\n\`\`\`\n${codeSnippet}\n\`\`\`` : ''}
 以 JSON 格式回复。`;
   }
 
-  private parseResponse(text: string): ParsedValidationResponse | null {
+  private parseResponse(
+    text: string,
+    attribution?: IssueAttribution
+  ): ParsedValidationResponse | null {
     try {
       const json = extractJSON(text);
       if (!json) return null;
@@ -1536,18 +1607,26 @@ ${codeSnippet ? `**代码片段**:\n\`\`\`\n${codeSnippet}\n\`\`\`` : ''}
           ? (parsed.revised_severity as 'critical' | 'error' | 'warning' | 'suggestion')
           : undefined;
 
+      // Do this before voting or emitting validation events, not at report time.
+      const insufficientAttribution =
+        attribution &&
+        parsed.validation_status === 'confirmed' &&
+        !attribution.supportsConfirmation(parsed.pr_attribution);
       return {
-        validation_status: parsed.validation_status,
-        final_confidence: parsed.final_confidence ?? 0.5,
+        validation_status: insufficientAttribution ? 'uncertain' : parsed.validation_status,
+        final_confidence: insufficientAttribution ? 0.5 : (parsed.final_confidence ?? 0.5),
         grounding_evidence: {
           checked_files: parsed.grounding_evidence?.checked_files ?? [],
           checked_symbols: checkedSymbols,
           related_context: parsed.grounding_evidence?.related_context ?? '',
-          reasoning: parsed.grounding_evidence?.reasoning ?? parsed.reasoning ?? '',
+          reasoning: insufficientAttribution
+            ? 'No verified base/head comparison and causal net PR change for this finding'
+            : (parsed.grounding_evidence?.reasoning ?? parsed.reasoning ?? ''),
         },
         rejection_reason: parsed.rejection_reason,
         revised_description: parsed.revised_description,
         revised_severity: revisedSeverity,
+        pr_attribution: parsed.pr_attribution,
       };
     } catch {
       return null;
@@ -1661,8 +1740,8 @@ ${codeSnippet ? `**代码片段**:\n\`\`\`\n${codeSnippet}\n\`\`\`` : ''}
       finalStatus = responses[responses.length - 1]!.validation_status;
     }
 
-    // Use last response's details
-    const lastResponse = responses[responses.length - 1]!;
+    // Do not attach revised details from a round with an unsupported verdict.
+    const lastResponse = responses.findLast((r) => r.validation_status === finalStatus)!;
 
     return {
       id: issue.id,
@@ -1687,7 +1766,7 @@ ${codeSnippet ? `**代码片段**:\n\`\`\`\n${codeSnippet}\n\`\`\`` : ''}
           ? 0.5
           : responses
               .filter((r) => r.validation_status === finalStatus)
-              .reduce((sum, r) => sum + r.final_confidence, 0) / maxVotes,
+              .reduce((sum, r) => sum + r.final_confidence, 0) / votes[finalStatus],
       rejection_reason: finalStatus === 'rejected' ? lastResponse.rejection_reason : undefined,
     };
   }

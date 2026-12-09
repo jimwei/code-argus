@@ -173,6 +173,8 @@ export interface RawIssue {
   suggestion?: string;
   /** Related code snippet */
   code_snippet?: string;
+  /** Files containing changes that cause this finding when the symptom is elsewhere. */
+  related_files?: string[];
   /** Initial confidence score (0-1) */
   confidence: number;
   /** Source agent that found this issue */
@@ -555,6 +557,8 @@ export interface ReviewMetadata {
   review_strategy?: 'multi' | 'single';
   primary_reviewer?: string;
   review_complete?: boolean;
+  /** The pinned discovery diff contained no files within the review coverage rules. */
+  no_reviewable_changes?: boolean;
   incomplete_reasons?: string[];
   reviewer_max_turns?: Record<string, number>;
 }
@@ -822,6 +826,8 @@ export interface ReviewInput {
    * Optional if external diff is provided.
    */
   targetRef?: string;
+  /** Exact PR target tip SHA. Source must also be an exact SHA. Attribution uses their merge base, even for an incremental or external discovery diff. */
+  prTarget?: string;
   /**
    * External diff input options
    * When provided, allows bypassing git diff computation.

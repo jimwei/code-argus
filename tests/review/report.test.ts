@@ -78,6 +78,17 @@ describe('calculateMetrics', () => {
     expect(metrics.by_category.logic).toBe(1);
   });
 
+  it('counts attribution-uncertain findings separately from rejected findings', () => {
+    const rawIssues = [
+      createMockValidatedIssue({ id: 'confirmed', validation_status: 'confirmed' }),
+      createMockValidatedIssue({ id: 'rejected', validation_status: 'rejected' }),
+      createMockValidatedIssue({ id: 'uncertain', validation_status: 'uncertain' }),
+    ];
+    const metrics = calculateMetrics(rawIssues, [rawIssues[0]!]);
+
+    expect(metrics).toMatchObject({ total_scanned: 3, confirmed: 1, rejected: 1, uncertain: 1 });
+  });
+
   it('should bucket unrecognized categories instead of writing NaN', () => {
     const rawIssues = [
       createMockRawIssue({ id: '1', category: 'documentation' as RawIssue['category'] }),
